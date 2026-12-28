@@ -1,0 +1,32 @@
+# human-to-instrument
+
+> **Turn any person in a video into a musical instrument — through pure editing, never AI video/music generation.**
+
+친구 영상, 밈 영상, 기존 레퍼런스 영상 속 사람의 표정·장면·대사·음절을 **순수 컷편집·박자 정렬·음정 튜닝**으로 조합해 뮤직비디오로 만드는 프로젝트입니다.
+
+1. **Cross-LLM Open-Source Agent Skill (`agentskills.io`)** — Claude Code(Opus/Sonnet), Gemini Neon/CLI, OpenAI Codex/GPT 모두에서 동작하는 `SKILL.md` + Python DSP/FFmpeg 엔진 + 다중 박자·음정·연출 검증 루프.
+2. **Gacha Web App + Interactive Timeline Editor** — 뽑기기계처럼 초저단가(글로벌 기준 순마진 ~15%)로 재미있게 원샷 생성하고, 브라우저에서 즉시 음정·박자·클립을 수정할 수 있는 웹 서비스.
+
+## 3 Core Remix Modes
+
+| Mode | Reference Benchmark | Core Technique |
+|---|---|---|
+| **Mode A · Dialogue Beat Musical** | [제프프 `성기훈 - 얼음`](https://youtu.be/u_ziPVJyO1o) | 원본 대사·감탄사를 보존하고 비트 위에 리듬·음정만 정밀 정렬 + 코믹 자막 |
+| **Mode B · Melodic / Drum Instrument (YTPMV·음MAD)** | [이로이로TV `함정카드`](https://youtu.be/pevQ2BvCFLI) | 짧은 모음·비명·타격음을 `pyworld` 피치 평탄화 후 MIDI 음계·드럼으로 연주 + 좌우반전·멀티패널 분할 |
+| **Mode C · Flow / Sentence-Mix Mashup** | [정했다일기석 `에미넴 - 사랑찾아 인생찾아 Remix`](https://youtu.be/__dikMFhMRY) | `WhisperX` 강제정렬로 단어·음절을 타깃 곡의 랩/보컬 플로우·BPM에 밀착 조합 |
+
+## Documentation Index
+
+| # | Document | Contents |
+|---|---|---|
+| 01 | [`docs/01-concept-and-requirements.md`](docs/01-concept-and-requirements.md) | 원본 아이디어·요구사항, 레퍼런스 3종 해부, 입출력 스펙 및 비생성(Edit-Only) 원칙 |
+| 02 | [`docs/02-market-research-and-lessons.md`](docs/02-market-research-and-lessons.md) | 전 세계 7개 권역·OSS 31개·주요 채널 전수조사, 실패·종료·저작권 사례 10선 및 배울 점 |
+| 03 | [`docs/03-ui-ux-benchmark-and-spec.md`](docs/03-ui-ux-benchmark-and-spec.md) | 잘되는 UI/UX 해부(Tweenslop·Koala Sampler·MercMix·rip chopper·Mixy·Beatleap) 및 웹 화면·에디터 스펙 |
+| 04 | [`docs/04-technical-architecture.md`](docs/04-technical-architecture.md) | 크로스-LLM 스킬 표준, EDL JSON 스키마, 2-Stage 박자·음정·비디오 다중 검증 루프, 클린 라이선스 DSP·브라우저 렌더 스택 |
+| 05 | [`docs/05-monetization-and-unit-economics.md`](docs/05-monetization-and-unit-economics.md) | 글로벌 결제 스택(Creem vs Paddle vs Polar vs Stripe), 60초 실측 원가, 15% 순마진 뽑기기계 코인팩 수학 |
+| 06 | [`docs/06-implementation-roadmap.md`](docs/06-implementation-roadmap.md) | Phase 1(오픈소스 스킬 & 품질 실증) → Phase 2(뽑기 웹 & 에디터) → Phase 3(글로벌 결제 & 성장) 실행 계획 |
+
+## Project Status
+
+- **Phase 0 (Research & Planning)**: Completed (2026-12-28)
+- **Phase 1 (Cross-LLM Skill & Verification Engine)**: Ready to build upon blueprint confirmation
