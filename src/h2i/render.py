@@ -22,13 +22,85 @@ ASPECT_SIZES = {
 }
 
 
-def _highpass_180(y: np.ndarray, sr: int = SR) -> np.ndarray:
+def _highpass_voice(y: np.ndarray, sr: int = SR) -> np.ndarray:
     if len(y) < 32:
         return y
-    sos = butter(2, 180.0, btype="highpass", fs=sr, output="sos")
+    # Keep warm vocal chest resonance (120Hz HPF) instead of thinning out the voice
+    sos = butter(2, 120.0, btype="highpass", fs=sr, output="sos")
     return sosfilt(sos, y).astype(np.float32)
 
 
+def _presence_and_compress_voice(y: np.ndarray, sr: int = SR, target_rms: float = 0.23) -> np.ndarray:
+    """Add vocal presence (2.5kHz clarity), gentle compression, and RMS leveling so voice cuts over music."""
+    if len(y) < 32:
+        return y
+    y = _highpass_voice(y, sr)
+    # Gentle 1.8k-4.5k presence lift (+3 dB) for crisp speech intelligibility
+    sos_pres = butter(2, [1800.0, 4500.0], btype="bandpass", fs=sr, output="sos")
+    y = (y + 0.35 * sosfilt(sos_pres, y)).astype(np.float32)
+    # RMS normalize + soft vocal compression so quiet syllables don't disappear behind the song
+    rms = float(np.sqrt(np.mean(y ** 2) + 1e-12))
+    if rms > 1e-5:
+        y = y * (target_rms / rms)
+    # Soft knee vocal compressor (keeps punchy peaks without harsh clipping)
+    y = (np.tanh(y * 1.15) / 1.15).astype(np.float32)
+    peak = float(np.max(np.abs(y)) + 1e-9)
+    if peak > 0.88:
+        y = y * (0.88 / peak)
+    return y.astype(np.float32)
+
+
+def _pitch_tune_td_psola(
+    raw: np.ndarray,
+    target_hz: float,
+    pitch_mode: str,
+    sr: int = SR,
+) -> np.ndarray | None:
+    """Natural formant-preserving TD-PSOLA pitch tuning via Praat (parselmouth).
+
+    Preserves the person's authentic voice timbre, grit, and articulation instead of sounding robotic.
+    """
+    try:
+        import parselmouth
+        from parselmouth.praat import call
+    except Exception:
+        return None
+    try:
+        snd = parselmouth.Sound(raw.astype(np.float64), sampling_frequency=float(sr))
+        manip = call(snd, "To Manipulation", 0.005, 70.0, 650.0)
+        pt = call(manip, "Extract pitch tier")
+        n_pts = int(call(pt, "Get number of points"))
+        if n_pts < 2:
+            return None
+        vals = [float(call(pt, "Get value at index", i)) for i in range(1, n_pts + 1)]
+        times = [float(call(pt, "Get time from index", i)) for i in range(1, n_pts + 1)]
+        med = float(np.median(vals))
+        if med <= 40.0:
+            return None
+        # Keep pitch shift within human vocal comfort (-12..+12 st) via octave folding
+        t_hz = float(target_hz)
+        while t_hz / med > 2.05:
+            t_hz *= 0.5
+        while t_hz / med < 0.48:
+            t_hz *= 2.0
+
+        call(pt, "Remove points between", 0.0, snd.duration + 0.1)
+        for tm, f0 in zip(times, vals):
+            if pitch_mode == "flatten_and_shift":
+                # 92% lock to target note + 8% natural human micro-vibrato = dead-on pitch, real voice!
+                nf = t_hz * (0.92 + 0.08 * np.clip(f0 / med, 0.75, 1.35))
+            else:
+                # Preserve full expressive speech melody shifted cleanly into the song's key
+                nf = float(np.clip(f0 * (t_hz / med), 65.0, 900.0))
+            call(pt, "Add point", tm, float(nf))
+        call([manip, pt], "Replace pitch tier")
+        out_snd = call(manip, "Get resynthesis (overlap-add)")
+        arr = out_snd.values[0].astype(np.float32)
+        if len(arr) >= 64 and float(np.max(np.abs(arr))) > 1e-4:
+            return arr
+        return None
+    except Exception:
+        return None
 def _loop_or_trim(y: np.ndarray, target_len: int, fade_samples: int = 220) -> np.ndarray:
     """Fit clip cleanly to target length with crossfade vowel sustain if shorter."""
     if len(y) == 0 or target_len <= 0:
@@ -77,34 +149,11 @@ def _synth_event_audio(src_audio: np.ndarray, ev: TimelineEvent) -> np.ndarray:
 
     processed = raw
     if ev.pitch_mode != "none" and (ev.target_midi is not None or abs(ev.pitch_shift_st) > 0.05):
-        y64 = raw.astype(np.float64)
-        f0_raw, t = pw.dio(y64, SR, f0_floor=70.0, f0_ceil=750.0, frame_period=5.0)
-        f0 = pw.stonemask(y64, f0_raw, t, SR)
-        # Fallback to pw.harvest (much stronger on noisy/shouting clips) if DIO found too few voiced frames
-        if float(np.mean(f0 > 0)) < 0.35:
-            f0_h, t_h = pw.harvest(y64, SR, f0_floor=70.0, f0_ceil=750.0, frame_period=5.0)
-            if float(np.mean(f0_h > 0)) > float(np.mean(f0 > 0)):
-                f0, t = f0_h, t_h
-
-        sp = pw.cheaptrick(y64, f0, t, SR)
-        ap = pw.d4c(y64, f0, t, SR)
-        voiced_mask = f0 > 0
-
-        # Compute per-frame energy aligned to WORLD 5ms frames
-        hop = int(SR * 0.005)
-        frame_rms = np.array([
-            float(np.sqrt(np.mean(y64[i * hop: min(len(y64), i * hop + hop * 2)] ** 2) + 1e-12))
-            for i in range(len(f0))
-        ])
-        energetic = frame_rms >= (float(np.max(frame_rms)) * 0.12)
-
-        if np.any(voiced_mask) or (ev.pitch_mode == "flatten_and_shift" and ev.target_midi is not None):
-            target_hz = (
-                midi_to_hz(ev.target_midi)
-                if ev.target_midi is not None
-                else float(np.median(f0[voiced_mask])) * (2.0 ** (ev.pitch_shift_st / 12.0))
-            )
-            if ev.target_midi is not None and ev.source_f0_hz > 0:
+        # Determine target frequency
+        target_hz: float | None = None
+        if ev.target_midi is not None:
+            target_hz = midi_to_hz(ev.target_midi)
+            if ev.source_f0_hz > 0:
                 base_expected = 12.0 * np.log2(target_hz / ev.source_f0_hz)
                 while base_expected > 14.0:
                     base_expected -= 12.0
@@ -114,30 +163,51 @@ def _synth_event_audio(src_audio: np.ndarray, ev: TimelineEvent) -> np.ndarray:
                 if abs(fine_st) <= 2.0:
                     target_hz *= 2.0 ** (fine_st / 12.0)
 
-            new_f0 = f0.copy()
-            if ev.pitch_mode == "flatten_and_shift":
-                # Force ALL voiced + energetic frames cleanly onto target_hz & tighten noise aperiodicity
-                active = voiced_mask | energetic
-                new_f0[active] = target_hz
-                ap = np.clip(ap * 0.65, 0.0, 1.0)
-            else:
-                med = float(np.median(f0[voiced_mask]))
-                ratio = target_hz / max(med, 1e-6)
-                new_f0[voiced_mask] = np.clip(f0[voiced_mask] * ratio, 65.0, 1200.0)
+        # Primary: Praat TD-PSOLA (100% authentic human vocal tone & crisp consonants!)
+        psola_out = None
+        if target_hz is not None:
+            psola_out = _pitch_tune_td_psola(raw, target_hz, ev.pitch_mode, SR)
 
-            synth = pw.synthesize(new_f0, sp, ap, SR, frame_period=5.0)
-            processed = synth.astype(np.float32)
-    # Normalize clip energy cleanly before applying event gain
-    peak = float(np.max(np.abs(processed)) + 1e-9)
-    if peak > 1e-4:
-        processed = processed / peak * 0.72
+        if psola_out is not None:
+            processed = psola_out
+        else:
+            # Fallback: pyworld vocoder (handles extremely noisy/unvoiced shouts)
+            y64 = raw.astype(np.float64)
+            f0_raw, t = pw.dio(y64, SR, f0_floor=70.0, f0_ceil=750.0, frame_period=5.0)
+            f0 = pw.stonemask(y64, f0_raw, t, SR)
+            if float(np.mean(f0 > 0)) < 0.35:
+                f0_h, t_h = pw.harvest(y64, SR, f0_floor=70.0, f0_ceil=750.0, frame_period=5.0)
+                if float(np.mean(f0_h > 0)) > float(np.mean(f0 > 0)):
+                    f0, t = f0_h, t_h
+            sp = pw.cheaptrick(y64, f0, t, SR)
+            ap = pw.d4c(y64, f0, t, SR)
+            voiced_mask = f0 > 0
+            hop = int(SR * 0.005)
+            frame_rms = np.array([
+                float(np.sqrt(np.mean(y64[i * hop: min(len(y64), i * hop + hop * 2)] ** 2) + 1e-12))
+                for i in range(len(f0))
+            ])
+            energetic = frame_rms >= (float(np.max(frame_rms)) * 0.12)
+            if np.any(voiced_mask) or (ev.pitch_mode == "flatten_and_shift" and target_hz is not None):
+                use_hz = target_hz if target_hz is not None else float(np.median(f0[voiced_mask])) * (2.0 ** (ev.pitch_shift_st / 12.0))
+                new_f0 = f0.copy()
+                if ev.pitch_mode == "flatten_and_shift":
+                    new_f0[voiced_mask | energetic] = use_hz
+                    ap = np.clip(ap * 0.65, 0.0, 1.0)
+                else:
+                    med = float(np.median(f0[voiced_mask]))
+                    new_f0[voiced_mask] = np.clip(f0[voiced_mask] * (use_hz / max(med, 1e-6)), 65.0, 1200.0)
+                processed = pw.synthesize(new_f0, sp, ap, SR, frame_period=5.0).astype(np.float32)
 
-    # Always clean sub-150Hz mic rumble so human voice cuts cleanly above the beat's kick/bass
-    processed = _highpass_180(processed, SR)
+    # Vocal-forward presence EQ + RMS normalization so original voice is ALWAYS crystal clear!
+    processed = _presence_and_compress_voice(processed, SR, target_rms=0.24)
 
-    if ev.fit_duration and ev.pitch_mode == "none":
+    if ev.fit_duration:
+        # Natural speech/singing phrase fitting: NEVER awkwardly loop full sentences!
         ratio = len(processed) / max(1, target_len)
-        if 1.04 < ratio <= 1.45:
+        if 1.04 < ratio <= 1.55:
+            processed = librosa.effects.time_stretch(processed, rate=float(ratio)).astype(np.float32)
+        elif 0.72 <= ratio < 0.94:
             processed = librosa.effects.time_stretch(processed, rate=float(ratio)).astype(np.float32)
         if len(processed) >= target_len:
             out = processed[:target_len].copy()
@@ -156,16 +226,16 @@ def _synth_event_audio(src_audio: np.ndarray, ev: TimelineEvent) -> np.ndarray:
 
     gain = float(10.0 ** (ev.gain_db / 20.0))
     return (out * gain).astype(np.float32)
-
-def render_audio_mix(edl: EDL, out_dir: Path) -> tuple[Path, Path]:
-    """Render full stereo mix WAV and isolated lead stem WAV for Stage 1 verification."""
+def render_audio_mix(edl: EDL, out_dir: Path) -> tuple[Path, Path, Path]:
+    """Render vocal-forward stereo mix WAV (with automatic sidechain ducking), lead stem, and backing stem."""
     out_dir.mkdir(parents=True, exist_ok=True)
     total_samples = int(np.ceil(edl.duration_ms * SR / 1000.0)) + SR // 5
-    mix_l = np.zeros(total_samples, dtype=np.float32)
-    mix_r = np.zeros(total_samples, dtype=np.float32)
+    bk_l = np.zeros(total_samples, dtype=np.float32)
+    bk_r = np.zeros(total_samples, dtype=np.float32)
+    voc_l = np.zeros(total_samples, dtype=np.float32)
+    voc_r = np.zeros(total_samples, dtype=np.float32)
     lead_mono = np.zeros(total_samples, dtype=np.float32)
 
-    # Load source audio into RAM once
     src_cache: dict[str, np.ndarray] = {}
     for s in edl.sources:
         y, _ = sf.read(s.audio_path, dtype="float32", always_2d=False)
@@ -173,7 +243,7 @@ def render_audio_mix(edl: EDL, out_dir: Path) -> tuple[Path, Path]:
             y = np.mean(y, axis=1)
         src_cache[s.id] = y
 
-    # 1) Backing track
+    # 1) Load & RMS-normalize backing track cleanly so it supports (never drowns) the human voice
     if edl.backing_track.type != "none":
         if edl.backing_track.type == "preset" and edl.backing_track.preset_id:
             loops = max(1, int(np.ceil(edl.duration_ms / max(1, int(4 * 4 * 60000 / edl.bpm)))))
@@ -186,7 +256,6 @@ def render_audio_mix(edl: EDL, out_dir: Path) -> tuple[Path, Path]:
         if bk_wav and bk_wav.exists():
             bk, bk_sr = sf.read(str(bk_wav), dtype="float32", always_2d=True)
             if bk_sr != SR:
-                # Resample via ffmpeg if needed
                 resamp = out_dir / "backing_44k.wav"
                 subprocess.run(
                     ["ffmpeg", "-y", "-i", str(bk_wav), "-ar", str(SR), "-ac", "2", str(resamp)],
@@ -195,14 +264,18 @@ def render_audio_mix(edl: EDL, out_dir: Path) -> tuple[Path, Path]:
                 bk, _ = sf.read(str(resamp), dtype="float32", always_2d=True)
             if bk.shape[1] == 1:
                 bk = np.repeat(bk, 2, axis=1)
+            # Level backing track to consistent -16.5 dBFS RMS baseline before applying gain_db
+            bk_rms = float(np.sqrt(np.mean(bk ** 2) + 1e-12))
+            if bk_rms > 1e-5:
+                bk = bk * (0.14 / bk_rms)
             bk_gain = float(10.0 ** (edl.backing_track.gain_db / 20.0))
             off = int(edl.backing_track.beat_offset_ms * SR / 1000)
             s_dst = max(0, off)
             s_src = max(0, -off)
             n = min(total_samples - s_dst, len(bk) - s_src)
             if n > 0:
-                mix_l[s_dst: s_dst + n] += bk[s_src: s_src + n, 0] * bk_gain
-                mix_r[s_dst: s_dst + n] += bk[s_src: s_src + n, 1] * bk_gain
+                bk_l[s_dst: s_dst + n] = bk[s_src: s_src + n, 0] * bk_gain
+                bk_r[s_dst: s_dst + n] = bk[s_src: s_src + n, 1] * bk_gain
 
     # 2) Synthesize and place every human instrument event
     primary_lead_id = next((t.id for t in edl.tracks if t.role in ("melody", "phrase")), None)
@@ -221,25 +294,37 @@ def render_audio_mix(edl: EDL, out_dir: Path) -> tuple[Path, Path]:
             pan = float(np.clip(ev.pan, -1.0, 1.0))
             gl = np.sqrt(0.5 * (1.0 - pan))
             gr = np.sqrt(0.5 * (1.0 + pan))
-            mix_l[start_s:end_s] += clipped * gl
-            mix_r[start_s:end_s] += clipped * gr
+            voc_l[start_s:end_s] += clipped * gl
+            voc_r[start_s:end_s] += clipped * gr
             if is_lead:
                 lead_mono[start_s:end_s] += clipped
-    # Trim exact duration + soft-knee master limiter (-0.8 dBTP)
+
+    # 3) Smooth sidechain ducking (-4.5 dB on backing track whenever human voice is active!)
+    win = int(SR * 0.08)
+    voc_abs = np.maximum(np.abs(voc_l), np.abs(voc_r))
+    kernel = np.ones(win, dtype=np.float32) / win
+    env = np.convolve(voc_abs, kernel, mode="same")
+    duck = np.clip(1.0 - 0.42 * np.clip(env / 0.06, 0.0, 1.0), 0.56, 1.0)
+    bk_duck_l = bk_l * duck
+    bk_duck_r = bk_r * duck
+
     exact_n = int(round(edl.duration_ms * SR / 1000.0))
-    stereo = np.stack([mix_l[:exact_n], mix_r[:exact_n]], axis=1)
+    mix_l = bk_duck_l[:exact_n] + voc_l[:exact_n]
+    mix_r = bk_duck_r[:exact_n] + voc_r[:exact_n]
+    stereo = np.stack([mix_l, mix_r], axis=1)
     peak = float(np.max(np.abs(stereo)) + 1e-9)
-    if peak > 0.85:
-        stereo = np.tanh(stereo / peak * 1.15) * 0.90
+    if peak > 0.88:
+        stereo = np.tanh(stereo / peak * 1.12) * 0.90
     else:
         stereo = np.clip(stereo, -0.92, 0.92)
 
     mix_path = out_dir / "mix.wav"
     lead_path = out_dir / "lead_stem.wav"
+    backing_path = out_dir / "backing_stem.wav"
     sf.write(str(mix_path), stereo, SR, subtype="PCM_16")
     sf.write(str(lead_path), np.clip(lead_mono[:exact_n], -0.95, 0.95), SR, subtype="PCM_16")
-    return mix_path, lead_path
-
+    sf.write(str(backing_path), np.stack([bk_duck_l[:exact_n], bk_duck_r[:exact_n]], axis=1), SR, subtype="PCM_16")
+    return mix_path, lead_path, backing_path
 
 def _render_panel_video(edl: EDL, track_idx: int, out_mp4: Path, panel_w: int, panel_h: int) -> Path:
     """Render one track's sequence of visual clips cleanly via FFmpeg concat."""
@@ -452,7 +537,7 @@ def render_edl(edl: EDL, out_mp4: Path, work_dir: Path | None = None) -> dict[st
     wdir = (work_dir or (out_mp4.parent / "_render_tmp")).resolve()
     wdir.mkdir(parents=True, exist_ok=True)
 
-    mix_wav, lead_wav = render_audio_mix(edl, wdir)
+    mix_wav, lead_wav, backing_wav = render_audio_mix(edl, wdir)
     canvas_w, canvas_h = ASPECT_SIZES[edl.aspect_ratio]
 
     panel_files: list[tuple[Path, int, int]] = []
@@ -515,5 +600,6 @@ def render_edl(edl: EDL, out_mp4: Path, work_dir: Path | None = None) -> dict[st
         "video": out_mp4,
         "mix_wav": mix_wav,
         "lead_wav": lead_wav,
+        "backing_wav": backing_wav,
         "work_dir": wdir,
     }

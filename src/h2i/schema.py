@@ -129,7 +129,7 @@ class EDL(BaseModel):
 class VerificationIssue(BaseModel):
     event_id: str | None = None
     track_id: str | None = None
-    kind: Literal["beat_drift", "pitch_error", "clipping", "loudness", "av_drift", "black_frame"]
+    kind: Literal["beat_drift", "pitch_error", "clipping", "loudness", "av_drift", "black_frame", "low_vocal_snr"]
     severity: Literal["error", "warning"]
     measured: float
     target: float
@@ -143,6 +143,7 @@ class VerificationReport(BaseModel):
     beat_p90_err_ms: float
     pitch_median_err_cents: float
     pitch_p90_err_cents: float
+    vocal_to_backing_snr_db: float = 0.0
     lufs_approx: float
     true_peak_db: float
     av_drift_ms: float

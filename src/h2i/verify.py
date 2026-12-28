@@ -133,13 +133,18 @@ def verify_render(
     mix_wav: Path,
     lead_wav: Path,
     out_dir: Path,
+    backing_wav: Path | None = None,
 ) -> VerificationReport:
     """Run Stage 1 deterministic DSP & A/V verification + generate visual diagnostic PNGs."""
     mix_y, _ = sf.read(str(mix_wav), dtype="float32", always_2d=True)
     lead_y, _ = sf.read(str(lead_wav), dtype="float32", always_2d=False)
     if lead_y.ndim > 1:
         lead_y = np.mean(lead_y, axis=1)
-
+    bk_y = None
+    if backing_wav is not None and Path(backing_wav).exists():
+        bk_y, _ = sf.read(str(backing_wav), dtype="float32", always_2d=False)
+        if bk_y.ndim > 1:
+            bk_y = np.mean(bk_y, axis=1)
     issues: list[VerificationIssue] = []
     beat_errors: list[float] = []
     pitch_errors: list[float] = []
@@ -220,11 +225,29 @@ def verify_render(
                 "pitch_err_cents": pitch_err_cents,
             })
 
-    # 3) Mix loudness, peak, and A/V sync
+    # 3) Mix loudness, peak, Vocal-to-Backing SNR audibility gate, and A/V sync
     true_peak = float(np.max(np.abs(mix_y)) + 1e-9)
     true_peak_db = float(20.0 * np.log10(true_peak))
     rms_all = float(np.sqrt(np.mean(mix_y ** 2) + 1e-12))
     lufs_approx = float(20.0 * np.log10(rms_all) - 0.691)
+
+    vocal_snr_db = 6.0
+    if bk_y is not None and len(bk_y) > 0:
+        n_min = min(len(lead_y), len(bk_y))
+        active_mask = np.abs(lead_y[:n_min]) > 0.015
+        if np.sum(active_mask) > int(SR * 0.1):
+            v_rms = float(np.sqrt(np.mean(lead_y[:n_min][active_mask] ** 2) + 1e-12))
+            b_rms = float(np.sqrt(np.mean(bk_y[:n_min][active_mask] ** 2) + 1e-12))
+            vocal_snr_db = round(float(20.0 * np.log10(v_rms / max(b_rms, 1e-6))), 2)
+            if vocal_snr_db < 2.5:
+                issues.append(VerificationIssue(
+                    kind="low_vocal_snr",
+                    severity="error",
+                    measured=vocal_snr_db,
+                    target=4.5,
+                    delta=round(4.5 - vocal_snr_db, 2),
+                    suggestion=f"Voice is buried under backing ({vocal_snr_db:.1f} dB SNR). Lower backing_track.gain_db by -3.0 dB.",
+                ))
 
     if true_peak_db > -0.2:
         issues.append(VerificationIssue(
@@ -254,6 +277,7 @@ def verify_render(
         beat_med <= BEAT_MEDIAN_THRESHOLD_MS
         and pitch_med <= PITCH_MEDIAN_THRESHOLD_CENTS
         and true_peak_db <= -0.2
+        and vocal_snr_db >= 2.5
     )
 
     return VerificationReport(
@@ -262,6 +286,7 @@ def verify_render(
         beat_p90_err_ms=beat_p90,
         pitch_median_err_cents=pitch_med,
         pitch_p90_err_cents=pitch_p90,
+        vocal_to_backing_snr_db=vocal_snr_db,
         lufs_approx=round(lufs_approx, 1),
         true_peak_db=round(true_peak_db, 2),
         av_drift_ms=av_drift_ms,
@@ -269,7 +294,6 @@ def verify_render(
         diag_audio_path=str(diag_audio),
         diag_storyboard_path=str(diag_sb),
     )
-
 
 def render_and_verify_loop(
     edl: EDL,
@@ -291,8 +315,12 @@ def render_and_verify_loop(
             last_artifacts["mix_wav"],
             last_artifacts["lead_wav"],
             out_dir=pass_dir,
+            backing_wav=last_artifacts.get("backing_wav"),
         )
-        has_fixable_errors = any(i.kind in ("beat_drift", "pitch_error", "clipping") for i in last_report.issues)
+        has_fixable_errors = any(
+            i.kind in ("beat_drift", "pitch_error", "clipping", "low_vocal_snr")
+            for i in last_report.issues
+        )
         if (last_report.passed and not has_fixable_errors) or p_idx == max_passes:
             break
         patches: list[dict] = []
@@ -322,6 +350,11 @@ def render_and_verify_loop(
                 patches.append({
                     "op": "set_backing",
                     "gain_db": round(cur_edl.backing_track.gain_db - 2.0, 1),
+                })
+            elif issue.kind == "low_vocal_snr":
+                patches.append({
+                    "op": "set_backing",
+                    "gain_db": round(cur_edl.backing_track.gain_db - 3.0, 1),
                 })
 
         if not patches:
