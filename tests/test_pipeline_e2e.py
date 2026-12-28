@@ -122,7 +122,7 @@ def test_generalized_human_instrument_compiler_and_acappella(tmp_path: Path) -> 
     from h2i.instrument import (
         analyze_song_key_and_grid, compile_human_instrument,
         compose_instrument_edl, compose_video_acappella_edl,
-        find_silence_bounded_phrase,
+        compose_gokseong_hybrid_edl, find_silence_bounded_phrase,
     )
     from h2i.presets import render_preset_backing
     src_mp4 = _make_synthetic_human_video(tmp_path / "friend.mp4")
@@ -146,6 +146,10 @@ def test_generalized_human_instrument_compiler_and_acappella(tmp_path: Path) -> 
             assert (ev.timeline_end_ms - ev.timeline_start_ms) + 25 >= (ev.clip_end_ms - ev.clip_start_ms)
     cs, ce, f0 = find_silence_bounded_phrase(bank.sources[0].audio_path, 450, 750)
     assert ce > cs + 100 and f0 > 0.0
+    # Verify Gokseong Hybrid (syllable melodic pitch-riff sequencer + full-phrase punchlines)
+    gk = compose_gokseong_hybrid_edl(profile, bpm=116.0, bars=4, aspect_ratio="9:16")
+    assert gk.backing_track.type == "none" and len(gk.tracks) == 4
+    assert len(gk.tracks[0].events) >= 1 and len(gk.tracks[1].events) >= 6
 
 def test_mcp_server_exposes_expected_tools() -> None:
     presets = json.loads(list_presets())

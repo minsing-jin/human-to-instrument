@@ -203,7 +203,7 @@ def build_human_instrument_remix(
     source_paths: list[str],
     out_dir: str,
     music_path: str | None = None,
-    style: Literal["ensemble_hook", "acappella"] = "ensemble_hook",
+    style: Literal["ensemble_hook", "acappella", "gokseong_hybrid"] = "ensemble_hook",
     acappella_bpm: float = 112.0,
     priority_keywords: list[str] | None = None,
     aspect_ratio: Literal["9:16", "1:1", "16:9"] = "9:16",

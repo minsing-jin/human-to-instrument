@@ -79,7 +79,7 @@ def main(argv: list[str] | None = None) -> int:
     p_in = sub.add_parser("instrument", help="Compile 1..N human videos into a key-matched instrument or Pure Video A Cappella + 5-pass RSI")
     p_in.add_argument("--sources", nargs="+", required=True, help="Input human video files")
     p_in.add_argument("--music", default=None, help="Target song/instrumental audio path (omit for Pure Video A Cappella)")
-    p_in.add_argument("--style", choices=["ensemble_hook", "acappella"], default="ensemble_hook")
+    p_in.add_argument("--style", choices=["ensemble_hook", "acappella", "gokseong_hybrid"], default="ensemble_hook")
     p_in.add_argument("--bpm", type=float, default=112.0, help="BPM when running pure acappella mode")
     p_in.add_argument("--keywords", nargs="*", default=[], help="Signature catchphrase keywords to prioritize")
     p_in.add_argument("--aspect", choices=["9:16", "1:1", "16:9"], default="9:16")
@@ -88,6 +88,12 @@ def main(argv: list[str] | None = None) -> int:
     p_in.add_argument("--no-isolate", action="store_true", help="Skip Demucs source vocal isolation")
     p_in.add_argument("--critic", action="store_true", help="Enable Stage 2 Gemini native-audio listening critic")
     p_in.add_argument("--out-dir", required=True)
+
+    # studio (real lightweight Web Alignment Studio wired to local h2i engine)
+    p_st = sub.add_parser("studio", help="Launch lightweight local Web Alignment Studio (Video/Music Embed + Drag/Click Timeline Editor)")
+    p_st.add_argument("--host", default="127.0.0.1")
+    p_st.add_argument("--port", type=int, default=8765)
+    p_st.add_argument("--workspace", default="tmp/studio_work", help="Directory for studio projects and renders")
     args = parser.parse_args(argv)
 
     if args.cmd == "presets":
@@ -217,6 +223,10 @@ def main(argv: list[str] | None = None) -> int:
             "melodic_samples": len(profile.melodic_notes),
             "verification": report.model_dump(),
         }, ensure_ascii=False, indent=2))
+        return 0
+    if args.cmd == "studio":
+        from h2i.studio_server import serve_studio
+        serve_studio(host=args.host, port=args.port, workspace=Path(args.workspace))
         return 0
     return 1
 

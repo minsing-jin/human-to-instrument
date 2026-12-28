@@ -1,0 +1,514 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Human-to-Instrument · Web Alignment Studio</title>
+<style>
+  :root {
+    --bg: #0c0f17; --panel: #141926; --panel2: #1b2234; --border: #2a3450;
+    --fg: #edf2ff; --muted: #8b99bb; --accent: #6c8cff; --accent2: #22d3ee;
+    --ok: #34d399; --warn: #fbbf24; --err: #f87171;
+    --t-phrase: #6c8cff; --t-melody: #a855f7; --t-bass: #10b981; --t-perc: #f59e0b;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Segoe UI", sans-serif; background: var(--bg); color: var(--fg); height: 100vh; display: flex; flex-direction: column; overflow: hidden; }
+  header { height: 50px; background: var(--panel); border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; padding: 0 16px; gap: 12px; flex-shrink: 0; }
+  .brand { font-weight: 700; font-size: 15px; display: flex; align-items: center; gap: 8px; }
+  .pill { font-size: 11px; padding: 3px 8px; border-radius: 999px; background: var(--panel2); border: 1px solid var(--border); color: var(--muted); }
+  .pill.ok { color: var(--ok); border-color: rgba(52,211,153,.35); }
+  .pill.busy { color: var(--warn); border-color: rgba(251,191,36,.45); }
+  .actions { display: flex; align-items: center; gap: 8px; }
+  button { background: var(--panel2); color: var(--fg); border: 1px solid var(--border); border-radius: 7px; padding: 6px 12px; font-size: 12.5px; font-weight: 600; cursor: pointer; transition: .12s; }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.primary:hover { filter: brightness(1.08); }
+  button.danger { color: var(--err); border-color: rgba(248,113,113,.35); }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+
+  .workspace { flex: 1; display: grid; grid-template-columns: 280px 1fr 290px; min-height: 0; }
+  aside, .inspector { background: var(--panel); border-right: 1px solid var(--border); padding: 12px; overflow-y: auto; display: flex; flex-direction: column; gap: 14px; }
+  .inspector { border-right: none; border-left: 1px solid var(--border); }
+  h3 { margin: 0 0 8px 0; font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+  .proj-list { display: flex; flex-direction: column; gap: 6px; }
+  .proj-item { padding: 9px 10px; border-radius: 8px; background: var(--panel2); border: 1px solid var(--border); cursor: pointer; }
+  .proj-item.active { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
+  .proj-title { font-size: 13px; font-weight: 700; margin-bottom: 3px; }
+  .proj-meta { font-size: 11px; color: var(--muted); }
+
+  .card { background: var(--panel2); border: 1px solid var(--border); border-radius: 9px; padding: 10px; display: flex; flex-direction: column; gap: 8px; }
+  label { font-size: 11.5px; color: var(--muted); display: flex; flex-direction: column; gap: 4px; }
+  input, textarea, select { background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; font-size: 12.5px; font-family: inherit; }
+  textarea { resize: vertical; min-height: 62px; }
+  .row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+
+  main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+  .stage { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(220px, 340px) 1fr; gap: 12px; padding: 12px; border-bottom: 1px solid var(--border); overflow: hidden; }
+  .video-box { background: #05070c; border: 1px solid var(--border); border-radius: 10px; display: flex; align-items: center; justify-content: center; overflow: hidden; position: relative; }
+  video { max-width: 100%; max-height: 100%; border-radius: 8px; }
+  .diag-box { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 10px; display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+  .diag-tabs { display: flex; gap: 6px; margin-bottom: 8px; }
+  .diag-tabs button.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .diag-img-wrap { flex: 1; min-height: 0; overflow: auto; display: flex; align-items: flex-start; justify-content: center; background: #090c14; border-radius: 6px; padding: 6px; }
+  .diag-img-wrap img { max-width: 100%; height: auto; border-radius: 4px; }
+
+  /* Interactive Beat-Grid Alignment Timeline */
+  .timeline-wrap { height: 245px; flex-shrink: 0; background: #0e1320; display: flex; flex-direction: column; }
+  .tl-bar { height: 34px; padding: 0 12px; border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; font-size: 12px; color: var(--muted); }
+  .tl-scroll { flex: 1; overflow: auto; position: relative; padding: 8px 12px; }
+  .tl-canvas { position: relative; min-width: 100%; }
+  .tl-ruler { height: 22px; position: relative; border-bottom: 1px solid var(--border); margin-left: 105px; margin-bottom: 6px; }
+  .beat-mark { position: absolute; top: 0; bottom: 0; border-left: 1px solid rgba(139,153,187,.22); font-size: 10px; color: var(--muted); padding-left: 3px; pointer-events: none; }
+  .beat-mark.bar { border-left-color: rgba(108,140,255,.55); color: var(--fg); font-weight: 600; }
+  .tl-row { display: flex; align-items: center; height: 38px; margin-bottom: 5px; position: relative; }
+  .tl-label { width: 105px; flex-shrink: 0; font-size: 11.5px; font-weight: 700; color: var(--muted); padding-right: 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tl-lane { flex: 1; height: 34px; background: rgba(255,255,255,.025); border: 1px solid rgba(42,52,80,.7); border-radius: 6px; position: relative; }
+  .ev-chip {
+    position: absolute; top: 3px; height: 26px; border-radius: 5px; padding: 0 6px;
+    font-size: 11px; font-weight: 600; color: #fff; display: flex; align-items: center;
+    overflow: hidden; white-space: nowrap; text-overflow: ellipsis; cursor: grab; user-select: none;
+    border: 1px solid rgba(255,255,255,.22); box-shadow: 0 1px 4px rgba(0,0,0,.35);
+  }
+  .ev-chip:active { cursor: grabbing; }
+  .ev-chip.selected { outline: 2px solid #fff; z-index: 5; filter: brightness(1.15); }
+  .role-phrase { background: var(--t-phrase); }
+  .role-melody { background: var(--t-melody); }
+  .role-bass { background: var(--t-bass); }
+  .role-percussion { background: var(--t-perc); }
+  .playhead { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--accent2); pointer-events: none; z-index: 10; }
+  .status-msg { font-size: 11.5px; color: var(--ok); }
+  .status-msg.err { color: var(--err); }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span>🎛️ Human-to-Instrument · Web Alignment Studio</span>
+    <span id="metaBadge" class="pill">Loading…</span>
+    <span id="dspBadge" class="pill ok">DSP Ready</span>
+  </div>
+  <div class="actions">
+    <span id="statusText" class="status-msg"></span>
+    <button id="btnUndo" disabled>되돌리기</button>
+    <button id="btnRender" class="primary">⚡ Re-Render MP4 (Rubber Band R3)</button>
+  </div>
+</header>
+
+<div class="workspace">
+  <!-- LEFT: Projects + Real Video/Music Embed Builder -->
+  <aside>
+    <div>
+      <h3>📂 로드된 프로젝트</h3>
+      <div id="projList" class="proj-list"></div>
+    </div>
+    <div class="card">
+      <h3>🎬 영상 + 음악 임베드 (자동 정렬)</h3>
+      <label>프로젝트 이름
+        <input id="inName" placeholder="my_gokseong_remix" value="my_hybrid_remix">
+      </label>
+      <label>사람 영상 URL 또는 로컬 경로 (줄바꿈으로 여러 개)
+        <textarea id="inVideos" placeholder="https://www.youtube.com/shorts/...&#10;/path/to/friend.mp4"></textarea>
+      </label>
+      <label>음악 URL 또는 로컬 MP3/WAV (비우면 순수 사람 아카펠라/곡성 하이브리드)
+        <input id="inMusic" placeholder="(선택) https://youtu.be/... 또는 song.wav">
+      </label>
+      <div class="row">
+        <label>스타일
+          <select id="inStyle">
+            <option value="gokseong_hybrid">곡성 하이브리드 (멜로디 리프+풀대사)</option>
+            <option value="acappella">순수 4성부 SATB 아카펠라</option>
+            <option value="ensemble_hook">노래 맞춤 (원곡 키/비트)</option>
+          </select>
+        </label>
+        <label>BPM
+          <input id="inBpm" type="number" value="112" min="70" max="170">
+        </label>
+      </div>
+      <button id="btnBuild" class="primary">🚀 Auto-Align & Build</button>
+    </div>
+  </aside>
+
+  <!-- CENTER: Live Video Preview + Diagnostics + Interactive Drag/Click Alignment Timeline -->
+  <main>
+    <div class="stage">
+      <div class="video-box">
+        <video id="player" controls playsinline></video>
+      </div>
+      <div class="diag-box">
+        <div class="diag-tabs">
+          <button id="tabSb" class="active">4×4 스토리보드</button>
+          <button id="tabAu">박자·음정 DSP 그래프</button>
+        </div>
+        <div class="diag-img-wrap">
+          <img id="diagImg" alt="Diagnostics">
+        </div>
+      </div>
+    </div>
+
+    <div class="timeline-wrap">
+      <div class="tl-bar">
+        <span><b>Alignment Timeline</b> — 클립을 <b>좌우 드래그</b>해 박자를 맞추고, <b>클릭</b>해 우측 패널에서 음정·볼륨을 바로 수정하세요.</span>
+        <span id="playTime">0.00s / 0.00s</span>
+      </div>
+      <div class="tl-scroll" id="tlScroll">
+        <div class="tl-canvas" id="tlCanvas"></div>
+      </div>
+    </div>
+  </main>
+
+  <!-- RIGHT: Selected Event Surgical Inspector -->
+  <section class="inspector">
+    <div>
+      <h3>🎯 선택 클립 정밀 수정 (Click / Drag)</h3>
+      <div id="emptySel" class="card" style="color:var(--muted);font-size:12px;">
+        하단 타임라인에서 클립(유행어·리프·베이스·드럼)을 클릭하면 박자(ms)·음정(MIDI/반음)·볼륨·반전을 즉시 수정할 수 있습니다.
+      </div>
+      <div id="selCard" class="card" style="display:none;">
+        <div style="font-weight:700;font-size:13px;" id="selId"></div>
+        <label>자막 / 대사 텍스트
+          <input id="fText">
+        </label>
+        <div class="row">
+          <label>시작 (ms) <input id="fStart" type="number" step="10"></label>
+          <label>끝 (ms) <input id="fEnd" type="number" step="10"></label>
+        </div>
+        <div class="row">
+          <label>원본 시작 (ms) <input id="fCStart" type="number" step="10"></label>
+          <label>원본 끝 (ms) <input id="fCEnd" type="number" step="10"></label>
+        </div>
+        <div class="row">
+          <label>타깃 MIDI (음정) <input id="fMidi" type="number" placeholder="원음 유지"></label>
+          <label>미세 시프트 (반음) <input id="fShift" type="number" step="0.25"></label>
+        </div>
+        <div class="row">
+          <label>피치 엔진 모드
+            <select id="fPitchMode">
+              <option value="none">none (원본 생목소리)</option>
+              <option value="preserve_contour">preserve_contour (자연 R3)</option>
+              <option value="flatten_and_shift">flatten_and_shift (신스 악기화)</option>
+            </select>
+          </label>
+          <label>볼륨 Gain (dB) <input id="fGain" type="number" step="0.5"></label>
+        </div>
+        <label style="flex-direction:row;align-items:center;gap:6px;cursor:pointer;">
+          <input id="fFlip" type="checkbox"> 좌우 반전 (Flip H)
+        </label>
+        <div class="row">
+          <button id="btnApplyEv" class="primary">✓ 패치 적용</button>
+          <button id="btnDelEv" class="danger">삭제</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>🎚️ 반주 / 마스터 밸런스</h3>
+      <label>배경 반주 Gain (dB)
+        <input id="fBkGain" type="number" step="0.5" value="-4.0">
+      </label>
+      <button id="btnApplyBk">반주 Gain 적용</button>
+    </div>
+  </section>
+</div>
+
+<script>
+const PX_PER_SEC = 58;
+let curProject = null;
+let selectedEventId = null;
+let diagTab = "sb";
+let historyStack = [];
+
+const $ = (id) => document.getElementById(id);
+function setStatus(msg, isErr = false) {
+  const el = $("statusText");
+  el.textContent = msg;
+  el.className = "status-msg" + (isErr ? " err" : "");
+}
+
+async function fetchProjects(selectId = null) {
+  const r = await fetch("/api/projects");
+  const data = await r.json();
+  const list = $("projList");
+  list.innerHTML = "";
+  for (const p of data.projects) {
+    const div = document.createElement("div");
+    div.className = "proj-item" + (curProject && curProject.id === p.id ? " active" : "");
+    div.innerHTML = `<div class="proj-title">${p.name}</div><div class="proj-meta">${p.bpm} BPM · ${p.tracks}트랙 · ${p.events}클립 · ${(p.duration_ms/1000).toFixed(1)}s</div>`;
+    div.onclick = () => loadProject(p.id);
+    list.appendChild(div);
+  }
+  if (!curProject && data.projects.length > 0) {
+    const pref = selectId || (data.projects.find(x => x.id.includes("gokseong")) || data.projects[0]).id;
+    await loadProject(pref);
+  } else if (selectId) {
+    await loadProject(selectId);
+  }
+}
+
+async function loadProject(pid) {
+  const r = await fetch(`/api/project/${encodeURIComponent(pid)}`);
+  if (!r.ok) return setStatus("프로젝트 로드 실패", true);
+  curProject = await r.json();
+  selectedEventId = null;
+  renderAll();
+}
+
+function renderAll() {
+  if (!curProject) return;
+  const edl = curProject.edl;
+  $("metaBadge").textContent = `${edl.bpm} BPM · ${edl.key} · ${(edl.duration_ms/1000).toFixed(1)}s`;
+  $("fBkGain").value = edl.backing_track?.gain_db ?? -4.0;
+  const v = $("player");
+  if (curProject.video_url && v.getAttribute("data-src") !== curProject.video_url) {
+    v.setAttribute("data-src", curProject.video_url);
+    v.src = curProject.video_url;
+  }
+  updateDiagImg();
+  renderTimeline();
+  renderInspector();
+  // Highlight active sidebar item
+  document.querySelectorAll(".proj-item").forEach(el => {
+    el.classList.toggle("active", el.querySelector(".proj-title")?.textContent === curProject.name);
+  });
+}
+
+function updateDiagImg() {
+  if (!curProject) return;
+  $("tabSb").classList.toggle("active", diagTab === "sb");
+  $("tabAu").classList.toggle("active", diagTab === "au");
+  $("diagImg").src = diagTab === "sb" ? (curProject.storyboard_url || "") : (curProject.audio_diag_url || "");
+}
+
+function renderTimeline() {
+  const edl = curProject.edl;
+  const durSec = Math.max(4, edl.duration_ms / 1000);
+  const laneW = Math.ceil(durSec * PX_PER_SEC);
+  const canvas = $("tlCanvas");
+  canvas.style.width = (laneW + 115) + "px";
+  canvas.innerHTML = "";
+
+  // Beat ruler
+  const ruler = document.createElement("div");
+  ruler.className = "tl-ruler";
+  ruler.style.width = laneW + "px";
+  const beatSec = 60 / Math.max(40, edl.bpm);
+  for (let b = 0; b * beatSec <= durSec; b++) {
+    const mk = document.createElement("div");
+    mk.className = "beat-mark" + (b % 4 === 0 ? " bar" : "");
+    mk.style.left = (b * beatSec * PX_PER_SEC) + "px";
+    if (b % 4 === 0) mk.textContent = `B${Math.floor(b/4)+1}`;
+    ruler.appendChild(mk);
+  }
+  canvas.appendChild(ruler);
+
+  // Playhead line
+  const ph = document.createElement("div");
+  ph.className = "playhead";
+  ph.id = "playheadLine";
+  ph.style.left = "105px";
+  canvas.appendChild(ph);
+
+  for (const tr of edl.tracks) {
+    const row = document.createElement("div");
+    row.className = "tl-row";
+    const lbl = document.createElement("div");
+    lbl.className = "tl-label";
+    lbl.textContent = `${tr.id} (${tr.role})`;
+    const lane = document.createElement("div");
+    lane.className = "tl-lane";
+    lane.style.width = laneW + "px";
+
+    for (const ev of tr.events) {
+      const chip = document.createElement("div");
+      chip.className = `ev-chip role-${tr.role}` + (ev.id === selectedEventId ? " selected" : "");
+      const leftPx = (ev.timeline_start_ms / 1000) * PX_PER_SEC;
+      const wPx = Math.max(16, ((ev.timeline_end_ms - ev.timeline_start_ms) / 1000) * PX_PER_SEC);
+      chip.style.left = leftPx + "px";
+      chip.style.width = wPx + "px";
+      chip.title = `${ev.id}: ${ev.text || ev.clip_id} (${ev.timeline_start_ms}-${ev.timeline_end_ms}ms)`;
+      chip.textContent = ev.text || ev.clip_id;
+
+      // Click to select + seek video + Drag horizontally to shift beat timing!
+      chip.onmousedown = (e) => {
+        e.preventDefault();
+        selectedEventId = ev.id;
+        renderInspector();
+        document.querySelectorAll(".ev-chip").forEach(c => c.classList.remove("selected"));
+        chip.classList.add("selected");
+        const startX = e.clientX;
+        const origStart = ev.timeline_start_ms;
+        const origEnd = ev.timeline_end_ms;
+        let moved = false;
+
+        const onMove = (me) => {
+          const dx = me.clientX - startX;
+          if (Math.abs(dx) > 4) moved = true;
+          if (!moved) return;
+          const dMs = Math.round((dx / PX_PER_SEC) * 1000 / 20) * 20;
+          const ns = Math.max(0, origStart + dMs);
+          chip.style.left = ((ns / 1000) * PX_PER_SEC) + "px";
+        };
+        const onUp = async (ue) => {
+          window.removeEventListener("mousemove", onMove);
+          window.removeEventListener("mouseup", onUp);
+          if (!moved) {
+            $("player").currentTime = origStart / 1000;
+            return;
+          }
+          const dx = ue.clientX - startX;
+          const dMs = Math.round((dx / PX_PER_SEC) * 1000 / 20) * 20;
+          const ns = Math.max(0, origStart + dMs);
+          const ne = Math.max(ns + 80, origEnd + dMs);
+          await applyPatches([{ op: "update_event", event_id: ev.id, fields: { timeline_start_ms: ns, timeline_end_ms: ne } }], `이동됨: ${ev.id} → ${ns}ms`);
+        };
+        window.addEventListener("mousemove", onMove);
+        window.addEventListener("mouseup", onUp);
+      };
+      lane.appendChild(chip);
+    }
+    row.appendChild(lbl);
+    row.appendChild(lane);
+    canvas.appendChild(row);
+  }
+}
+
+function findEvent(id) {
+  if (!curProject || !id) return null;
+  for (const tr of curProject.edl.tracks) {
+    for (const ev of tr.events) if (ev.id === id) return ev;
+  }
+  return null;
+}
+
+function renderInspector() {
+  const ev = findEvent(selectedEventId);
+  $("emptySel").style.display = ev ? "none" : "block";
+  $("selCard").style.display = ev ? "flex" : "none";
+  if (!ev) return;
+  $("selId").textContent = `${ev.id} · ${ev.source_id}`;
+  $("fText").value = ev.text || "";
+  $("fStart").value = ev.timeline_start_ms;
+  $("fEnd").value = ev.timeline_end_ms;
+  $("fCStart").value = ev.clip_start_ms;
+  $("fCEnd").value = ev.clip_end_ms;
+  $("fMidi").value = ev.target_midi ?? "";
+  $("fShift").value = ev.pitch_shift_st ?? 0;
+  $("fPitchMode").value = ev.pitch_mode || "none";
+  $("fGain").value = ev.gain_db ?? 0;
+  $("fFlip").checked = Boolean(ev.visual_fx?.flip_h);
+}
+
+async function applyPatches(patches, okMsg = "패치 저장됨 (Re-Render를 누르면 MP4 반영)") {
+  if (!curProject) return;
+  const r = await fetch(`/api/project/${encodeURIComponent(curProject.id)}/patch`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ patches }),
+  });
+  const data = await r.json();
+  if (!r.ok) return setStatus(data.error || "패치 실패", true);
+  curProject = data.project;
+  setStatus(okMsg);
+  renderAll();
+}
+
+$("btnApplyEv").onclick = async () => {
+  const ev = findEvent(selectedEventId);
+  if (!ev) return;
+  const midiRaw = $("fMidi").value.trim();
+  const fields = {
+    text: $("fText").value,
+    timeline_start_ms: parseInt($("fStart").value, 10) || 0,
+    timeline_end_ms: parseInt($("fEnd").value, 10) || 100,
+    clip_start_ms: parseInt($("fCStart").value, 10) || 0,
+    clip_end_ms: parseInt($("fCEnd").value, 10) || 100,
+    target_midi: midiRaw === "" ? null : parseInt(midiRaw, 10),
+    pitch_shift_st: parseFloat($("fShift").value) || 0,
+    pitch_mode: $("fPitchMode").value,
+    gain_db: parseFloat($("fGain").value) || 0,
+    visual_fx: { ...(ev.visual_fx || {}), flip_h: $("fFlip").checked },
+  };
+  await applyPatches([{ op: "update_event", event_id: ev.id, fields }], `✓ ${ev.id} 수정 저장됨`);
+};
+
+$("btnDelEv").onclick = async () => {
+  if (!selectedEventId) return;
+  const id = selectedEventId;
+  selectedEventId = null;
+  await applyPatches([{ op: "delete_event", event_id: id }], `🗑️ ${id} 삭제됨`);
+};
+
+$("btnApplyBk").onclick = async () => {
+  await applyPatches([{ op: "set_backing", gain_db: parseFloat($("fBkGain").value) || -4.0 }], "✓ 반주 Gain 저장됨");
+};
+
+$("btnRender").onclick = async () => {
+  if (!curProject) return;
+  $("btnRender").disabled = true;
+  $("dspBadge").className = "pill busy";
+  $("dspBadge").textContent = "Rendering (Serial Low-RAM)…";
+  setStatus("Rubber Band R3 + FFmpeg 렌더링 중…");
+  try {
+    const r = await fetch(`/api/project/${encodeURIComponent(curProject.id)}/render`, { method: "POST" });
+    const data = await r.json();
+    if (!r.ok) {
+      setStatus(data.error || "렌더링 실패", true);
+      $("dspBadge").textContent = "Render Error";
+      return;
+    }
+    curProject = data.project;
+    const v = data.verification;
+    $("dspBadge").className = "pill ok";
+    $("dspBadge").textContent = `Beat ${v.beat_ms}ms · Pitch ${v.pitch_cents}¢ · Cut ${v.truncated_phrase_count}`;
+    setStatus("✓ MP4 재렌더링 완료!");
+    renderAll();
+  } finally {
+    $("btnRender").disabled = false;
+  }
+};
+
+$("btnBuild").onclick = async () => {
+  const videos = $("inVideos").value.split("\n").map(s => s.trim()).filter(Boolean);
+  if (!videos.length) return setStatus("사람 영상 URL 또는 파일 경로를 1개 이상 입력하세요", true);
+  $("btnBuild").disabled = true;
+  $("dspBadge").className = "pill busy";
+  $("dspBadge").textContent = "Building Project (Serial)…";
+  setStatus("영상 임베드 분석 & 자동 정렬 중…");
+  try {
+    const r = await fetch("/api/embed/build", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: $("inName").value.trim(),
+        video_inputs: videos,
+        music_input: $("inMusic").value.trim(),
+        style: $("inStyle").value,
+        bpm: parseFloat($("inBpm").value) || 112,
+      }),
+    });
+    const data = await r.json();
+    if (!r.ok) return setStatus(data.error || "빌드 실패", true);
+    setStatus(`✓ 새 프로젝트 '${data.project_id}' 완성!`);
+    $("dspBadge").className = "pill ok";
+    $("dspBadge").textContent = "Build Ready";
+    await fetchProjects(data.project_id);
+  } finally {
+    $("btnBuild").disabled = false;
+  }
+};
+
+$("tabSb").onclick = () => { diagTab = "sb"; updateDiagImg(); };
+$("tabAu").onclick = () => { diagTab = "au"; updateDiagImg(); };
+
+$("player").addEventListener("timeupdate", () => {
+  const v = $("player");
+  const cur = v.currentTime || 0;
+  const dur = v.duration || (curProject ? curProject.edl.duration_ms / 1000 : 0);
+  $("playTime").textContent = `${cur.toFixed(2)}s / ${dur.toFixed(2)}s`;
+  const ph = $("playheadLine");
+  if (ph) ph.style.left = (105 + cur * PX_PER_SEC) + "px";
+});
+
+fetchProjects();
+</script>
+</body>
+</html>

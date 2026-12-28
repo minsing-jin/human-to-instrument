@@ -31,10 +31,14 @@ Any 1..N human videos can be compiled automatically into a key-aware `HumanInstr
 
 - **Pure Human Video A Cappella (ZERO external backing track — 100% Content-ID-Free!)**:
   `h2i instrument --sources <vid1.mp4> [vid2.mp4 ...] --style acappella --bpm 112 --keywords <catchphrase1> --critic --max-passes 5 --out-dir ./work`
+- **Gokseong Hybrid (JFF `곡성 리믹스` style: alternating melodic syllable pitch-riff sequencer bars + 100% full uncut catchphrase punchline bars)**:
+  `h2i instrument --sources <vid1.mp4> [vid2.mp4 ...] --style gokseong_hybrid --bpm 116 --keywords <catchphrase1> --critic --max-passes 5 --out-dir ./work`
 - **Song-Matched Remix (any user song + JFF Ted Chang 1k-4kHz vocal mid-carving + ~25% rest breathing room)**:
   `h2i instrument --sources <vid1.mp4> [vid2.mp4 ...] --music <song.wav|mp3> --keywords <catchphrase1> --critic --max-passes 5 --out-dir ./work`
+- **Interactive Web Alignment Studio (Video/Music Embed + Drag/Click Timeline Editor)**:
+  `h2i studio --port 8765`
 - **MCP Tool**:
-  `build_human_instrument_remix(source_paths=[...], style="acappella"|"ensemble_hook", music_path=..., priority_keywords=[...], out_dir="./work", max_passes=5, enable_audio_critic=True)`
+  `build_human_instrument_remix(source_paths=[...], style="acappella"|"gokseong_hybrid"|"ensemble_hook", music_path=..., priority_keywords=[...], out_dir="./work", max_passes=5, enable_audio_critic=True)`
 ## Step-by-Step Multi-Pass Workflow (Manual / Custom Control)
 
 Always run the full **Analyze → Curate → Render & 5-Pass Verify → Visual Critique → Patch** loop.
