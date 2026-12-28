@@ -347,6 +347,44 @@ def verify_render(
                             suggestion="Replace noisy clip with a cleaner vowel clip for tighter pitch lock.",
                         ))
 
+            # Generalized Full-Phrase Completion Gate: catch mid-word cuts on lead phrases (>=260ms, non-stutter)
+            clip_dur_ms = max(1, ev.clip_end_ms - ev.clip_start_ms)
+            slot_dur_ms = max(1, ev.timeline_end_ms - ev.timeline_start_ms)
+            is_stutter = ev.text.strip().endswith("-") or clip_dur_ms < 260
+            if not is_stutter and tr.role == "phrase" and ev.fit_duration:
+                if slot_dur_ms + 25 < clip_dur_ms:
+                    issues.append(VerificationIssue(
+                        event_id=ev.id, track_id=tr.id, kind="phrase_truncation", severity="error",
+                        measured=float(slot_dur_ms), target=float(clip_dur_ms),
+                        delta=float(clip_dur_ms - slot_dur_ms),
+                        suggestion=f"Timeline slot ({slot_dur_ms}ms) cuts off full phrase ({clip_dur_ms}ms). Extend timeline_end_ms.",
+                    ))
+                elif len(seg) >= int(SR * 0.25):
+                    tail_n = int(SR * 0.045)
+                    peak_rms = float(np.sqrt(np.mean(seg ** 2) + 1e-12))
+                    tail_rms = float(np.sqrt(np.mean(seg[-tail_n:] ** 2) + 1e-12))
+                    # Check if source audio STILL has active speech immediately after clip_end_ms
+                    src_obj = next((s for s in edl.sources if s.id == ev.source_id), None)
+                    if src_obj and peak_rms > 1e-4 and (tail_rms / peak_rms) > 0.42:
+                        try:
+                            src_y_chk, src_sr_chk = sf.read(src_obj.audio_path, dtype="float32", always_2d=False)
+                            if src_y_chk.ndim > 1:
+                                src_y_chk = np.mean(src_y_chk, axis=1)
+                            c_e = int(ev.clip_end_ms * src_sr_chk / 1000)
+                            after = src_y_chk[c_e : min(len(src_y_chk), c_e + int(src_sr_chk * 0.14))]
+                            if len(after) >= int(src_sr_chk * 0.05):
+                                after_rms = float(np.sqrt(np.mean(after ** 2) + 1e-12))
+                                src_sub = src_y_chk[max(0, int(ev.clip_start_ms * src_sr_chk / 1000)) : c_e]
+                                src_pk = float(np.sqrt(np.mean(src_sub ** 2) + 1e-12)) if len(src_sub) > 32 else peak_rms
+                                if after_rms > src_pk * 0.32:
+                                    issues.append(VerificationIssue(
+                                        event_id=ev.id, track_id=tr.id, kind="phrase_truncation", severity="error",
+                                        measured=round(after_rms / max(src_pk, 1e-6), 2), target=0.25,
+                                        delta=180.0,
+                                        suggestion=f"Phrase '{ev.text}' cut mid-syllable at clip_end_ms={ev.clip_end_ms}. Extend clip_end_ms by +180ms.",
+                                    ))
+                        except Exception:
+                            pass
             measured_events.append({
                 "event_id": ev.id,
                 "timeline_start_ms": ev.timeline_start_ms,
@@ -441,12 +479,15 @@ def verify_render(
                 suggestion=f"Gemini audio critic rejected: {critic.verdict}",
             ))
 
+    truncated_count = sum(1 for iss in issues if iss.kind == "phrase_truncation")
+
     passed = (
         beat_med <= BEAT_MEDIAN_THRESHOLD_MS
         and bk_beat_med <= BACKING_BEAT_THRESHOLD_MS
         and pitch_med <= PITCH_MEDIAN_THRESHOLD_CENTS
         and in_tune_pct >= PITCH_IN_TUNE_MIN_PCT
         and harmonic_consonance >= HARMONIC_CONSONANCE_MIN
+        and truncated_count == 0
         and true_peak_db <= -0.2
         and vocal_snr_db >= VOCAL_SNR_MIN_DB
         and (critic is None or critic.passed)
@@ -462,6 +503,7 @@ def verify_render(
         pitch_in_tune_pct=in_tune_pct,
         harmonic_consonance=harmonic_consonance,
         vocal_to_backing_snr_db=vocal_snr_db,
+        truncated_phrase_count=truncated_count,
         lufs_approx=round(lufs_approx, 1),
         true_peak_db=round(true_peak_db, 2),
         av_drift_ms=av_drift_ms,
@@ -568,6 +610,23 @@ def render_and_verify_loop(
                 patches.append({"op": "set_backing", "gain_db": round(cur_edl.backing_track.gain_db - 2.0, 1)})
             elif issue.kind == "low_vocal_snr":
                 patches.append({"op": "set_backing", "gain_db": round(cur_edl.backing_track.gain_db - 3.0, 1)})
+            elif issue.kind == "phrase_truncation" and issue.event_id in ev_lookup:
+                ev = ev_lookup[issue.event_id]
+                src_obj = next((s for s in cur_edl.sources if s.id == ev.source_id), None)
+                max_src_ms = src_obj.duration_ms if src_obj else (ev.clip_end_ms + 300)
+                ext_ms = max(120, min(320, int(round(issue.delta))))
+                new_clip_end = min(max_src_ms, ev.clip_end_ms + ext_ms)
+                # Find next event start on same track so extension never overlaps the next speaker
+                tr_events = next((t.events for t in cur_edl.tracks if any(e.id == ev.id for e in t.events)), [])
+                next_starts = [e.timeline_start_ms for e in tr_events if e.timeline_start_ms > ev.timeline_start_ms]
+                max_slot_end = (min(next_starts) - 20) if next_starts else cur_edl.duration_ms
+                needed_slot_end = ev.timeline_start_ms + (new_clip_end - ev.clip_start_ms) + 40
+                new_tl_end = min(max_slot_end, max(ev.timeline_end_ms, needed_slot_end))
+                patches.append({
+                    "op": "update_event",
+                    "event_id": ev.id,
+                    "fields": {"clip_end_ms": new_clip_end, "timeline_end_ms": new_tl_end},
+                })
 
         # Merge Gemini listening critic's own structured surgical patches for RSI self-improvement!
         if report.audio_critic and report.audio_critic.recommended_patches:

@@ -33,6 +33,72 @@ from h2i.verify import _extract_backing_subbeats_ms
 
 
 NOTE_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
+def find_silence_bounded_phrase(
+    audio_path: str | Path,
+    approx_start_ms: int,
+    approx_end_ms: int,
+    max_expand_ms: int = 450,
+    tail_pad_ms: int = 95,
+) -> tuple[int, int, float]:
+    """Generalized Full-Phrase Boundary Detector: never cut mid-word or drop final syllables!
+
+    Given an approximate speech window, scans outward up to `max_expand_ms` until vocal RMS
+    cleanly drops into silence (<16% of phrase RMS for >=40ms), then adds `tail_pad_ms` breath tail.
+    Returns (clean_start_ms, clean_end_ms, median_f0_hz).
+    """
+    import soundfile as sf
+    import pyworld as pw
+
+    y, sr = sf.read(str(audio_path), dtype="float32", always_2d=False)
+    if y.ndim > 1:
+        y = np.mean(y, axis=1)
+    total_ms = int(len(y) * 1000 / sr)
+    s0 = max(0, int(approx_start_ms * sr / 1000))
+    s1 = min(len(y), int(approx_end_ms * sr / 1000))
+    core = y[s0:s1]
+    if len(core) < int(sr * 0.05):
+        return max(0, approx_start_ms), min(total_ms, approx_end_ms), 180.0
+
+    hop = max(128, int(sr * 0.010))
+    core_rms = float(np.sqrt(np.mean(core ** 2) + 1e-12))
+    thresh = max(0.008, core_rms * 0.16)
+
+    win_s0 = max(0, s0 - int(max_expand_ms * sr / 1000))
+    win_s1 = min(len(y), s1 + int(max_expand_ms * sr / 1000))
+    end_samp = s1
+    quiet_run = 0
+    for p in range(s1, win_s1 - hop, hop):
+        fr_rms = float(np.sqrt(np.mean(y[p : p + hop] ** 2) + 1e-12))
+        if fr_rms < thresh:
+            quiet_run += 1
+            if quiet_run >= 4:
+                end_samp = p - 3 * hop
+                break
+        else:
+            quiet_run = 0
+            end_samp = p + hop
+
+    start_samp = s0
+    for p in range(s0, min(end_samp - hop, s0 + int(0.45 * sr)), hop):
+        fr_rms = float(np.sqrt(np.mean(y[p : p + hop] ** 2) + 1e-12))
+        if fr_rms >= thresh * 1.1:
+            start_samp = max(win_s0, p - int(0.035 * sr))
+            break
+
+    clean_s = max(0, int(start_samp * 1000 / sr))
+    clean_e = min(total_ms, int(end_samp * 1000 / sr) + tail_pad_ms)
+    if clean_e <= clean_s + 120:
+        clean_e = min(total_ms, clean_s + max(180, approx_end_ms - approx_start_ms))
+
+    sub = y[int(clean_s * sr / 1000) : int(clean_e * sr / 1000)].astype(np.float64)
+    med_f0 = 180.0
+    if len(sub) >= int(sr * 0.06):
+        f0, t = pw.dio(sub, sr, f0_floor=75.0, f0_ceil=650.0, frame_period=5.0)
+        f0 = pw.stonemask(sub, f0, t, sr)
+        v = f0[f0 > 0]
+        if len(v) >= 4:
+            med_f0 = float(np.median(v))
+    return clean_s, clean_e, round(med_f0, 1)
 
 
 class SongKeyProfile(BaseModel):
@@ -487,14 +553,18 @@ def compose_video_acappella_edl(
                 ))
             cur_beat += 1.0
 
-        full_dur_ms = max(280, (clip.end_ms - clip.vowel_start_ms) + 85)
-        needed = max(2, min(4, int(np.ceil(full_dur_ms / beat_ms))))
+        src_obj = next((s for s in profile.sources if s.id == clip.source_id), None)
+        max_src_ms = src_obj.duration_ms if src_obj else (clip.end_ms + 150)
+        c_start = max(0, clip.start_ms - 25)
+        c_end = min(max_src_ms, clip.end_ms + 110)
+        full_dur_ms = max(280, c_end - c_start)
+        # FULL-PHRASE COMPLETION INVARIANT (up to 8 beats — NEVER truncate a catchphrase mid-word!)
+        needed = max(2, min(8, int(np.ceil((full_dur_ms + 40) / beat_ms))))
         if cur_beat + needed > bars * 4:
             break
         t0 = int(round(cur_beat * beat_ms))
-        t1 = min(total_ms, int(round((cur_beat + needed) * beat_ms)) - 12)
+        t1 = min(total_ms, max(t0 + full_dur_ms + 30, int(round((cur_beat + needed) * beat_ms)) - 12))
 
-        # Gentle musical chord-tone snapping (+/-2.5st max so voice stays 100% human & tasty!)
         tgt_midi = None
         p_mode = "none"
         if clip.f0_hz >= 85.0 and clip.f0_confidence >= 0.35:
@@ -510,8 +580,8 @@ def compose_video_acappella_edl(
             id=f"aca_lead_{ev_i:03d}",
             source_id=clip.source_id,
             clip_id=clip.id,
-            clip_start_ms=clip.vowel_start_ms,
-            clip_end_ms=min(clip.end_ms + 85, clip.vowel_start_ms + max(full_dur_ms, t1 - t0)),
+            clip_start_ms=c_start,
+            clip_end_ms=c_end,
             timeline_start_ms=t0,
             timeline_end_ms=t1,
             text=clip.text,

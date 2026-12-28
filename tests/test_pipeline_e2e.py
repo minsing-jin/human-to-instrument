@@ -122,6 +122,7 @@ def test_generalized_human_instrument_compiler_and_acappella(tmp_path: Path) -> 
     from h2i.instrument import (
         analyze_song_key_and_grid, compile_human_instrument,
         compose_instrument_edl, compose_video_acappella_edl,
+        find_silence_bounded_phrase,
     )
     from h2i.presets import render_preset_backing
     src_mp4 = _make_synthetic_human_video(tmp_path / "friend.mp4")
@@ -139,6 +140,12 @@ def test_generalized_human_instrument_compiler_and_acappella(tmp_path: Path) -> 
     assert aca.backing_track.type == "none"
     assert len(aca.tracks) == 4
     assert all(len(t.events) >= 1 for t in aca.tracks)
+    # Verify generalized full-phrase completion invariant (no non-stutter lead event truncated by its slot)
+    for ev in aca.tracks[0].events:
+        if not ev.text.strip().endswith("-"):
+            assert (ev.timeline_end_ms - ev.timeline_start_ms) + 25 >= (ev.clip_end_ms - ev.clip_start_ms)
+    cs, ce, f0 = find_silence_bounded_phrase(bank.sources[0].audio_path, 450, 750)
+    assert ce > cs + 100 and f0 > 0.0
 
 def test_mcp_server_exposes_expected_tools() -> None:
     presets = json.loads(list_presets())

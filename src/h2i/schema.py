@@ -132,8 +132,9 @@ class VerificationIssue(BaseModel):
     track_id: str | None = None
     kind: Literal[
         "beat_drift", "backing_beat_mismatch", "pitch_error", "pitch_instability",
-        "key_mismatch", "metallic_artifact", "clipping", "loudness", "av_drift",
-        "black_frame", "low_vocal_snr", "high_vocal_snr", "audio_critic_fail",
+        "key_mismatch", "metallic_artifact", "phrase_truncation", "clipping",
+        "loudness", "av_drift", "black_frame", "low_vocal_snr", "high_vocal_snr",
+        "audio_critic_fail",
     ]
     severity: Literal["error", "warning"]
     measured: float
@@ -167,6 +168,7 @@ class VerificationReport(BaseModel):
     harmonic_consonance: float = 1.0
     vocal_to_backing_snr_db: float = 0.0
     metallic_artifact_ratio: float = 0.0
+    truncated_phrase_count: int = 0
     lufs_approx: float
     true_peak_db: float
     av_drift_ms: float

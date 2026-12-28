@@ -407,10 +407,11 @@ def render_audio_mix(edl: EDL, out_dir: Path) -> tuple[Path, Path, Path]:
     total_samples = int(np.ceil(edl.duration_ms * SR / 1000.0)) + SR // 5
     bk_l = np.zeros(total_samples, dtype=np.float32)
     bk_r = np.zeros(total_samples, dtype=np.float32)
-    voc_l = np.zeros(total_samples, dtype=np.float32)
-    voc_r = np.zeros(total_samples, dtype=np.float32)
+    lead_l = np.zeros(total_samples, dtype=np.float32)
+    lead_r = np.zeros(total_samples, dtype=np.float32)
+    band_l = np.zeros(total_samples, dtype=np.float32)
+    band_r = np.zeros(total_samples, dtype=np.float32)
     lead_mono = np.zeros(total_samples, dtype=np.float32)
-
     src_cache: dict[str, np.ndarray] = {}
     for s in edl.sources:
         y, _ = sf.read(s.audio_path, dtype="float32", always_2d=False)
@@ -479,11 +480,28 @@ def render_audio_mix(edl: EDL, out_dir: Path) -> tuple[Path, Path, Path]:
             pan = float(np.clip(ev.pan, -1.0, 1.0))
             gl = np.sqrt(0.5 * (1.0 - pan))
             gr = np.sqrt(0.5 * (1.0 + pan))
-            voc_l[start_s:end_s] += clipped * gl
-            voc_r[start_s:end_s] += clipped * gr
             if is_lead:
+                lead_l[start_s:end_s] += clipped * gl
+                lead_r[start_s:end_s] += clipped * gr
                 lead_mono[start_s:end_s] += clipped
+            else:
+                band_l[start_s:end_s] += clipped * gl
+                band_r[start_s:end_s] += clipped * gr
 
+    # 2a) Lead-Priority SATB Sidechain Ducking: carve 1k-4kHz & duck Choir/Bass/Beatbox (-5.5 dB) while Lead speaks,
+    #     then BLOOM the A Cappella band right back up in every breath/rest (zero overlapping dialogue clutter!)
+    if float(np.max(np.abs(band_l))) > 1e-5 or float(np.max(np.abs(band_r))) > 1e-5:
+        win_ld = int(SR * 0.065)
+        ld_env = np.convolve(np.abs(lead_mono), np.ones(win_ld, dtype=np.float32) / win_ld, mode="same")
+        ld_amt = np.clip(ld_env / 0.045, 0.0, 1.0)
+        band_duck = np.clip(1.0 - 0.48 * ld_amt, 0.50, 1.0)
+        sos_bmid = butter(2, [1000.0, 4200.0], btype="bandpass", fs=SR, output="sos")
+        bm_l = sosfilt(sos_bmid, band_l).astype(np.float32)
+        bm_r = sosfilt(sos_bmid, band_r).astype(np.float32)
+        band_l = (band_l - 0.55 * ld_amt * bm_l) * band_duck
+        band_r = (band_r - 0.55 * ld_amt * bm_r) * band_duck
+    voc_l = lead_l + band_l
+    voc_r = lead_r + band_r
     # 2b) Studio A Cappella stereo vocal plate/hall reverb glue (unifies different rooms/mics into 1 band!)
     if float(np.max(np.abs(voc_l))) > 1e-4 or float(np.max(np.abs(voc_r))) > 1e-4:
         rev_len = int(SR * 0.55)

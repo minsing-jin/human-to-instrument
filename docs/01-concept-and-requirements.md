@@ -56,6 +56,8 @@
   - [제프프 `황정민 - Kitsch`](https://www.youtube.com/watch?v=pg-DLTHKMLw) → **원본 배우의 시그니처 말투·유행어("드루와", "개쒸")를 원곡 가사 발음·박자에 자연스럽게 치환하고, 금속성 기계음 없이 ±1~3반음만 정교하게 튜닝하는 최고봉 베스트 케이스**.
   - [제프프 `호날두가 부르는 캐롤송`](https://www.youtube.com/watch?v=N4rFMUW9Fsk) → **유명 멜로디 + 시그니처 추임새(`SIUUU!`)를 자연 음질로 정확히 얹는 Mode B**의 정석.
   - [패드종결자 `흑형이 말하는데 비트를 깔면`](https://youtu.be/rBYR3za-2y8) · [DarkNecro `경매인 랩 배틀`](https://youtu.be/xHxVPGx3D0E) → **실제 넣은 음악 비트에 원본 말투/호흡을 박자 그대로 얹는 `rap_beat` 모드**의 정석.
+  - [제프프 `곡성 리믹스 remix`](https://youtu.be/i8jLkRGg75s) → **영화 속 인물 대사·숨소리·효과음("뭣이 중헌디!", 사투리 억양)을 리듬·음정·퍼커션으로 해체·재조립해 사람 자체를 악기로 만드는 최상위 벤치마크**.
+  - [제프프 `Ted Chang`](https://www.youtube.com/watch?v=VYoU76BkmXw) · [제프프 `Calmbledore`](https://youtu.be/kFmh9yA_IPo) → **문장 완창 + 1k-4kHz 보컬 카빙 + 25% 여백 + 순수 사람 비디오 아카펠라(4성부 합창·워킹베이스·비트박스)** 정석.
 
 - **웹 UX 방향 (User Refined)**:
   - 복잡한 가챠/장식보다 **① 사람 영상 임베드(URL/파일) + ② 음악 임베드(URL/파일) → ③ 자동 박자·음정 Alignment 타임라인에서 바로 드래그/클릭 수정**하는 직관적 편집 워크스페이스를 중심에 둔다.

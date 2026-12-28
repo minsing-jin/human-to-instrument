@@ -57,7 +57,8 @@ Read `clip_bank.json` transcripts BEFORE arranging:
   2. **True Absolute-Octave Pitch**: Median error ≤ 35 cents (NO `% 1200` octave hiding!) & frame stability ≥ 60%
   3. **True Harmonic Consonance**: Lead-vs-Backing chroma cosine similarity ≥ 0.45
   4. **Vocal-to-Backing SNR**: ≥ +2.5 dB (sweet spot `+5 to +8 dB`)
-  5. **Stage 2 Ruthless Native-Audio Critic (Gemini 4 Hydrogen)**: `beat_sync >= 7`, `pitch_match >= 7`, `voice_clarity >= 7`, AND **`naturalness >= 7` (zero metallic slop)** — automatically applies Gemini's `recommended_patches` across Passes 1→5!
+  5. **Full-Phrase Completion Gate (`truncated_phrase_count == 0`)**: Every non-stutter lead catchphrase MUST finish its natural silence tail (auto-extended in RSI loop if cut mid-syllable — NEVER chop `"줴줴이야!"`, `"L을 가져가!"`, `"아뇨아뇨아뇨!"` mid-word!)
+  6. **Stage 2 Ruthless Native-Audio Critic (Gemini 4 Hydrogen)**: `beat_sync >= 7`, `pitch_match >= 7`, `voice_clarity >= 7`, AND **`naturalness >= 7` (zero metallic slop)** — automatically applies Gemini's `recommended_patches` across Passes 1→5!
 
 ### Step 4: Visual & Director Critique (Mandatory!)
 Read `diag_audio.png` and `diag_storyboard.png` with your image reader, verify faces/captions/framing, and apply any final `patch_remix_edl` polish.
