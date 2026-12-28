@@ -32,23 +32,37 @@ def _highpass_voice(y: np.ndarray, sr: int = SR) -> np.ndarray:
     return sosfilt(sos, y).astype(np.float32)
 
 
-def _presence_and_compress_voice(y: np.ndarray, sr: int = SR, target_rms: float = 0.23) -> np.ndarray:
-    """Add vocal presence (2.5kHz clarity), gentle compression, and RMS leveling so voice cuts over music."""
+def _presence_and_compress_voice(
+    y: np.ndarray,
+    sr: int = SR,
+    target_rms: float = 0.17,
+    role: str = "lead",
+) -> np.ndarray:
+    """Role-aware studio vocal leveling: crisp natural lead, silky warm harmony/bass pads (zero harshness)."""
     if len(y) < 32:
         return y
     y = _highpass_voice(y, sr)
-    # Gentle 1.8k-4.5k presence lift (+3 dB) for crisp speech intelligibility
-    sos_pres = butter(2, [1800.0, 4500.0], btype="bandpass", fs=sr, output="sos")
-    y = (y + 0.35 * sosfilt(sos_pres, y)).astype(np.float32)
-    # RMS normalize + soft vocal compression so quiet syllables don't disappear behind the song
+    if role == "bass":
+        sos_lp = butter(2, 650.0, btype="lowpass", fs=sr, output="sos")
+        y = sosfilt(sos_lp, y).astype(np.float32)
+        target_rms = min(target_rms, 0.13)
+    elif role == "harmony":
+        sos_lp = butter(2, 2600.0, btype="lowpass", fs=sr, output="sos")
+        y = sosfilt(sos_lp, y).astype(np.float32)
+        target_rms = min(target_rms, 0.12)
+    elif role == "percussion":
+        target_rms = min(target_rms, 0.13)
+    else:
+        sos_pres = butter(2, [1800.0, 4200.0], btype="bandpass", fs=sr, output="sos")
+        y = (y + 0.18 * sosfilt(sos_pres, y)).astype(np.float32)
     rms = float(np.sqrt(np.mean(y ** 2) + 1e-12))
     if rms > 1e-5:
-        y = y * (target_rms / rms)
-    # Soft knee vocal compressor (keeps punchy peaks without harsh clipping)
-    y = (np.tanh(y * 1.15) / 1.15).astype(np.float32)
+        scale = min(4.0, target_rms / rms)
+        y = y * scale
+    y = (np.tanh(y * 1.05) / 1.05).astype(np.float32)
     peak = float(np.max(np.abs(y)) + 1e-9)
-    if peak > 0.88:
-        y = y * (0.88 / peak)
+    if peak > 0.82:
+        y = y * (0.82 / peak)
     return y.astype(np.float32)
 
 
@@ -283,6 +297,7 @@ def _synth_event_audio(
     src_audio: np.ndarray,
     ev: TimelineEvent,
     guide_audio: np.ndarray | None = None,
+    mix_role: str = "lead",
 ) -> np.ndarray:
     s0 = max(0, int(ev.clip_start_ms * SR / 1000))
     s1 = min(len(src_audio), max(s0 + int(SR * 0.04), int(ev.clip_end_ms * SR / 1000)))
@@ -357,9 +372,8 @@ def _synth_event_audio(
                     new_f0[voiced_mask] = np.clip(f0[voiced_mask] * (use_hz / max(med, 1e-6)), 65.0, 1200.0)
                 processed = pw.synthesize(new_f0, sp, ap, SR, frame_period=5.0).astype(np.float32)
 
-    # Vocal-forward presence EQ + RMS normalization so original voice is ALWAYS crystal clear!
-    processed = _presence_and_compress_voice(processed, SR, target_rms=0.24)
-
+    # Role-aware natural voice leveling (clear upfront lead, warm velvety backing pads)
+    processed = _presence_and_compress_voice(processed, SR, target_rms=0.17, role=mix_role)
     if ev.fit_duration:
         # Clean trim/pad with tight 5ms/12ms fades — ZERO muddy librosa.time_stretch!
         if len(processed) >= target_len:
@@ -443,11 +457,12 @@ def render_audio_mix(edl: EDL, out_dir: Path) -> tuple[Path, Path, Path]:
     primary_lead_id = next((t.id for t in edl.tracks if t.role in ("melody", "phrase")), None)
     for tr in edl.tracks:
         is_lead = (tr.id == primary_lead_id)
+        mix_role = "lead" if is_lead else ("bass" if tr.role == "bass" else ("percussion" if tr.role == "percussion" else "harmony"))
         for ev in tr.events:
             src_y = src_cache.get(ev.source_id)
             if src_y is None:
                 continue
-            seg = _synth_event_audio(src_y, ev, guide_audio=guide_audio)
+            seg = _synth_event_audio(src_y, ev, guide_audio=guide_audio, mix_role=mix_role)
             start_s = max(0, int(round(ev.timeline_start_ms * SR / 1000.0)))
             end_s = min(total_samples, start_s + len(seg))
             if end_s <= start_s:

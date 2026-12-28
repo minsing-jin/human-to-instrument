@@ -395,7 +395,7 @@ def compose_video_acappella_edl(
                 target_midi=root + third_iv,
                 pitch_mode="preserve_contour",
                 fit_duration=False,
-                gain_db=-6.5,
+                gain_db=-10.5,
                 pan=0.35 if half == 0 else -0.35,
                 visual_fx=VisualFX(flip_h=(half == 1), zoom_punch=1.04),
             ))
@@ -412,7 +412,7 @@ def compose_video_acappella_edl(
                 target_midi=max(40, root - 12),
                 pitch_mode="preserve_contour",
                 fit_duration=False,
-                gain_db=-4.5,
+                gain_db=-8.5,
                 pan=0.0,
                 visual_fx=VisualFX(flip_h=(bar % 2 == 1), zoom_punch=1.06),
             ))
@@ -421,13 +421,13 @@ def compose_video_acappella_edl(
             t0 = int(round((bar * 4 + step_half * 0.5) * beat_ms))
             if step_half in (0, 4):
                 c = kicks[bar % len(kicks)]
-                dur, g_db, fl = 150, -3.5, False
+                dur, g_db, fl = 135, -8.0, False
             elif step_half in (2, 6):
                 c = snares[bar % len(snares)]
-                dur, g_db, fl = 140, -4.0, True
+                dur, g_db, fl = 125, -9.0, True
             else:
                 c = hats[step_half % len(hats)]
-                dur, g_db, fl = 90, -8.5, False
+                dur, g_db, fl = 75, -13.5, False
             beatbox_events.append(TimelineEvent(
                 id=f"aca_bb_{bar}_{step_half}",
                 source_id=c.source_id,
