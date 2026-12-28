@@ -1,0 +1,189 @@
+"""Model Context Protocol (MCP) server for human-to-instrument.
+
+Exposes edit-only human-to-instrument tools to Claude Code, Claude Desktop,
+OpenAI Codex, Cursor, Gemini CLI, and any MCP-compatible agent.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Literal
+
+try:
+    from mcp.server.mcpserver import MCPServer as _MCPServer
+except ImportError:  # mcp 1.x fallback
+    from mcp.server.fastmcp import FastMCP as _MCPServer
+
+from h2i.analyze import analyze_sources
+from h2i.arrange import apply_edl_patches, generate_edl, save_edl
+from h2i.presets import list_presets_summary
+from h2i.render import render_edl
+from h2i.schema import ClipBank, EDL
+from h2i.verify import render_and_verify_loop, verify_render
+
+
+mcp = _MCPServer(
+    "human-to-instrument",
+    instructions=(
+        "Edit-only human-to-instrument music video remix engine. "
+        "Workflow: 1) list_presets -> 2) analyze_video_sources -> 3) create_remix_edl -> "
+        "4) render_and_verify_remix (multi-pass beat/pitch gate + diagnostic PNGs) -> "
+        "5) inspect diag_audio.png and diag_storyboard.png visually -> "
+        "6) patch_remix_edl & re-render until musical and funny."
+    ),
+)
+
+
+@mcp.tool()
+def list_presets() -> str:
+    """List built-in 100% CC0 Content-ID-safe musical presets (BPM, key, mode hint)."""
+    return json.dumps(list_presets_summary(), ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
+def analyze_video_sources(
+    source_paths: list[str],
+    work_dir: str,
+    reference_music_path: str | None = None,
+    enable_stt: bool = False,
+) -> str:
+    """Analyze 1..N human videos (+ optional reference music) into a pitch/onset-indexed clip_bank.json.
+
+    Returns counts by role (phrase, vowel, percussion) and the top candidate clips so the agent
+    can pick the funniest phrases, cleanest sustained vowels, and punchiest percussion hits.
+    """
+    wdir = Path(work_dir).resolve()
+    bank = analyze_sources(
+        [Path(p) for p in source_paths],
+        wdir,
+        music_path=Path(reference_music_path) if reference_music_path else None,
+        enable_stt=enable_stt,
+    )
+    top_clips = [c.model_dump() for c in bank.clips[:20]]
+    return json.dumps({
+        "bank_path": str(wdir / "clip_bank.json"),
+        "sources": len(bank.sources),
+        "total_clips": len(bank.clips),
+        "counts": {
+            r: sum(1 for c in bank.clips if c.role == r)
+            for r in ("phrase", "vowel", "percussion")
+        },
+        "reference_music": bank.reference_music.model_dump() if bank.reference_music else None,
+        "sample_clips": top_clips,
+    }, ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
+def create_remix_edl(
+    bank_path: str,
+    out_edl_path: str,
+    mode: Literal["dialogue_musical", "melodic_instrument", "flow_mashup"] = "melodic_instrument",
+    preset_id: str | None = None,
+    aspect_ratio: Literal["9:16", "1:1", "16:9"] = "9:16",
+    loops: int = 1,
+) -> str:
+    """Generate an editable Canonical EDL JSON from a clip_bank.json.
+
+    Modes:
+      - dialogue_musical: Mode A (JFF style — intact punchline phrases + beat + comic captions)
+      - melodic_instrument: Mode B (OtoMAD/YTPMV — flattened vowel melodies + drum hits + multi-panel)
+      - flow_mashup: Mode C (4-bar Brazilian funk / rap sentence-mix formula)
+    """
+    bank = ClipBank.model_validate_json(Path(bank_path).read_text(encoding="utf-8"))
+    edl = generate_edl(bank, mode=mode, preset_id=preset_id, aspect_ratio=aspect_ratio, loops=loops)
+    saved = save_edl(edl, Path(out_edl_path))
+    return json.dumps({
+        "edl_path": str(saved.resolve()),
+        "mode": edl.mode,
+        "bpm": edl.bpm,
+        "duration_ms": edl.duration_ms,
+        "tracks": [{"id": t.id, "role": t.role, "events": len(t.events)} for t in edl.tracks],
+    }, ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
+def patch_remix_edl(
+    edl_path: str,
+    patches: list[dict],
+    out_edl_path: str | None = None,
+) -> str:
+    """Apply surgical edits to an EDL JSON (pitch_shift_st, clip_start_ms, timeline_start_ms, flip_h, reverse, delete_event, set_backing)."""
+    src = Path(edl_path).resolve()
+    edl = EDL.model_validate_json(src.read_text(encoding="utf-8"))
+    updated = apply_edl_patches(edl, patches)
+    dest = Path(out_edl_path).resolve() if out_edl_path else src
+    save_edl(updated, dest)
+    return json.dumps({"edl_path": str(dest), "patches_applied": len(patches)}, indent=2)
+
+
+@mcp.tool()
+def render_and_verify_remix(
+    edl_path: str,
+    out_mp4_path: str,
+    work_dir: str,
+    max_passes: int = 3,
+) -> str:
+    """Render EDL to MP4 and run multi-pass Stage 1 DSP verification (beat ms + pitch cents + LUFS + A/V sync).
+
+    Automatically patches drifting beats & off-key notes up to `max_passes` times and emits:
+      - diag_audio.png (waveform + beat error + target vs measured F0 curve)
+      - diag_storyboard.png (4x4 bar-timestamped visual contact sheet)
+    Inspect those PNGs with your vision tool to refine comedic timing and visual cuts!
+    """
+    src = Path(edl_path).resolve()
+    edl = EDL.model_validate_json(src.read_text(encoding="utf-8"))
+    final_edl, report, artifacts = render_and_verify_loop(
+        edl,
+        Path(out_mp4_path).resolve(),
+        work_dir=Path(work_dir).resolve(),
+        max_passes=max_passes,
+    )
+    save_edl(final_edl, src)
+    return json.dumps({
+        "video_path": str(artifacts["video"]),
+        "edl_path": str(src),
+        "verification": report.model_dump(),
+    }, ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
+def auto_human_to_instrument(
+    source_paths: list[str],
+    out_dir: str,
+    mode: Literal["dialogue_musical", "melodic_instrument", "flow_mashup"] = "melodic_instrument",
+    preset_id: str | None = None,
+    reference_music_path: str | None = None,
+    aspect_ratio: Literal["9:16", "1:1", "16:9"] = "9:16",
+    loops: int = 1,
+    max_passes: int = 3,
+) -> str:
+    """One-shot end-to-end tool: analyze -> arrange -> multi-pass verified render -> diagnostic PNGs."""
+    odir = Path(out_dir).resolve()
+    bank = analyze_sources(
+        [Path(p) for p in source_paths],
+        odir,
+        music_path=Path(reference_music_path) if reference_music_path else None,
+    )
+    edl = generate_edl(bank, mode=mode, preset_id=preset_id, aspect_ratio=aspect_ratio, loops=loops)
+    final_edl, report, artifacts = render_and_verify_loop(
+        edl,
+        odir / "final_music_video.mp4",
+        work_dir=odir / "passes",
+        max_passes=max_passes,
+    )
+    edl_path = save_edl(final_edl, odir / "final.h2i.json")
+    return json.dumps({
+        "video_path": str(artifacts["video"]),
+        "edl_path": str(edl_path),
+        "bank_path": str(odir / "clip_bank.json"),
+        "verification": report.model_dump(),
+    }, ensure_ascii=False, indent=2)
+
+
+def main() -> None:
+    mcp.run()
+
+
+if __name__ == "__main__":
+    main()

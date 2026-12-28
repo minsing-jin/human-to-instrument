@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "human-to-instrument": {
+      "command": ".venv/bin/h2i-mcp",
+      "args": []
+    }
+  }
+}

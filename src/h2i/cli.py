@@ -1,0 +1,166 @@
+"""Command-line interface for human-to-instrument (used directly or by Agent Skills)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+from h2i.analyze import analyze_sources
+from h2i.arrange import apply_edl_patches, generate_edl, save_edl
+from h2i.presets import list_presets_summary
+from h2i.render import render_edl
+from h2i.schema import ClipBank, EDL
+from h2i.verify import render_and_verify_loop, verify_render
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="h2i",
+        description="Edit-only human-to-instrument music video CLI (Skill & MCP engine).",
+    )
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    # presets
+    sub.add_parser("presets", help="List built-in CC0 Content-ID-safe musical presets")
+
+    # analyze
+    p_an = sub.add_parser("analyze", help="Analyze 1..N human videos (+ optional song) into clip_bank.json")
+    p_an.add_argument("--sources", nargs="+", required=True, help="Input video/audio paths")
+    p_an.add_argument("--music", default=None, help="Optional reference song/music path")
+    p_an.add_argument("--out-dir", required=True, help="Workspace output directory")
+    p_an.add_argument("--stt", action="store_true", help="Enable optional faster-whisper word timestamps")
+    p_an.add_argument("--no-thumbs", action="store_true", help="Skip thumbnail extraction")
+
+    # arrange
+    p_ar = sub.add_parser("arrange", help="Generate an initial Canonical EDL JSON from a ClipBank")
+    p_ar.add_argument("--bank", required=True, help="Path to clip_bank.json")
+    p_ar.add_argument("--mode", choices=["dialogue_musical", "melodic_instrument", "flow_mashup"], default="melodic_instrument")
+    p_ar.add_argument("--preset", default=None, help="Preset ID (funk_130, musical_110, ytpmv_150, boombap_95, ode_128)")
+    p_ar.add_argument("--aspect", choices=["9:16", "1:1", "16:9"], default="9:16")
+    p_ar.add_argument("--loops", type=int, default=1)
+    p_ar.add_argument("--out", required=True, help="Output EDL JSON path")
+
+    # patch
+    p_pa = sub.add_parser("patch", help="Apply surgical JSON patches to an existing EDL")
+    p_pa.add_argument("--edl", required=True, help="Input EDL JSON path")
+    p_pa.add_argument("--patches-json", required=True, help="JSON array string or path to JSON patch file")
+    p_pa.add_argument("--out", required=True, help="Output EDL JSON path")
+
+    # render
+    p_re = sub.add_parser("render", help="Render an EDL JSON to MP4 + stems")
+    p_re.add_argument("--edl", required=True, help="Input EDL JSON path")
+    p_re.add_argument("--out", required=True, help="Output MP4 path")
+    p_re.add_argument("--work-dir", default=None, help="Intermediate directory")
+
+    # verify
+    p_ve = sub.add_parser("verify", help="Run Stage 1 DSP beat/pitch verification + PNG diagnostic sheets")
+    p_ve.add_argument("--edl", required=True)
+    p_ve.add_argument("--video", required=True)
+    p_ve.add_argument("--mix-wav", required=True)
+    p_ve.add_argument("--lead-wav", required=True)
+    p_ve.add_argument("--out-dir", required=True)
+
+    # auto (one-shot analyze -> arrange -> multi-pass render & verify loop)
+    p_au = sub.add_parser("auto", help="End-to-end analyze -> arrange -> multi-pass verified render")
+    p_au.add_argument("--sources", nargs="+", required=True)
+    p_au.add_argument("--music", default=None)
+    p_au.add_argument("--mode", choices=["dialogue_musical", "melodic_instrument", "flow_mashup"], default="melodic_instrument")
+    p_au.add_argument("--preset", default=None)
+    p_au.add_argument("--aspect", choices=["9:16", "1:1", "16:9"], default="9:16")
+    p_au.add_argument("--loops", type=int, default=1)
+    p_au.add_argument("--max-passes", type=int, default=3)
+    p_au.add_argument("--out-dir", required=True)
+
+    args = parser.parse_args(argv)
+
+    if args.cmd == "presets":
+        print(json.dumps(list_presets_summary(), ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "analyze":
+        bank = analyze_sources(
+            [Path(p) for p in args.sources],
+            Path(args.out_dir),
+            music_path=Path(args.music) if args.music else None,
+            enable_stt=args.stt,
+            extract_thumbs=not args.no_thumbs,
+        )
+        print(json.dumps({
+            "bank_path": str((Path(args.out_dir) / "clip_bank.json").resolve()),
+            "sources": len(bank.sources),
+            "clips": len(bank.clips),
+            "by_role": {
+                r: sum(1 for c in bank.clips if c.role == r)
+                for r in ("phrase", "vowel", "percussion")
+            },
+            "reference_bpm": bank.reference_music.bpm if bank.reference_music else None,
+        }, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "arrange":
+        bank = ClipBank.model_validate_json(Path(args.bank).read_text(encoding="utf-8"))
+        edl = generate_edl(bank, mode=args.mode, preset_id=args.preset, aspect_ratio=args.aspect, loops=args.loops)
+        out = save_edl(edl, Path(args.out))
+        print(json.dumps({
+            "edl_path": str(out.resolve()),
+            "mode": edl.mode,
+            "bpm": edl.bpm,
+            "duration_ms": edl.duration_ms,
+            "tracks": len(edl.tracks),
+            "total_events": sum(len(t.events) for t in edl.tracks),
+        }, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "patch":
+        edl = EDL.model_validate_json(Path(args.edl).read_text(encoding="utf-8"))
+        raw = args.patches_json
+        if Path(raw).exists():
+            patches = json.loads(Path(raw).read_text(encoding="utf-8"))
+        else:
+            patches = json.loads(raw)
+        updated = apply_edl_patches(edl, patches)
+        out = save_edl(updated, Path(args.out))
+        print(json.dumps({"edl_path": str(out.resolve()), "patches_applied": len(patches)}, indent=2))
+        return 0
+
+    if args.cmd == "render":
+        edl = EDL.model_validate_json(Path(args.edl).read_text(encoding="utf-8"))
+        art = render_edl(edl, Path(args.out), work_dir=Path(args.work_dir) if args.work_dir else None)
+        print(json.dumps({k: str(v) for k, v in art.items()}, indent=2))
+        return 0
+
+    if args.cmd == "verify":
+        edl = EDL.model_validate_json(Path(args.edl).read_text(encoding="utf-8"))
+        rep = verify_render(edl, Path(args.video), Path(args.mix_wav), Path(args.lead_wav), Path(args.out_dir))
+        print(rep.model_dump_json(indent=2))
+        return 0 if rep.passed else 2
+
+    if args.cmd == "auto":
+        out_dir = Path(args.out_dir).resolve()
+        bank = analyze_sources(
+            [Path(p) for p in args.sources],
+            out_dir,
+            music_path=Path(args.music) if args.music else None,
+        )
+        edl = generate_edl(bank, mode=args.mode, preset_id=args.preset, aspect_ratio=args.aspect, loops=args.loops)
+        final_edl, report, artifacts = render_and_verify_loop(
+            edl,
+            out_dir / "final_music_video.mp4",
+            work_dir=out_dir / "passes",
+            max_passes=args.max_passes,
+        )
+        edl_path = save_edl(final_edl, out_dir / "final.h2i.json")
+        print(json.dumps({
+            "video_path": str(artifacts["video"]),
+            "edl_path": str(edl_path),
+            "bank_path": str(out_dir / "clip_bank.json"),
+            "verification": report.model_dump(),
+        }, ensure_ascii=False, indent=2))
+        return 0
+
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

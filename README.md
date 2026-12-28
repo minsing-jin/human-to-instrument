@@ -26,7 +26,25 @@
 | 05 | [`docs/05-monetization-and-unit-economics.md`](docs/05-monetization-and-unit-economics.md) | 글로벌 결제 스택(Creem vs Paddle vs Polar vs Stripe), 60초 실측 원가, 15% 순마진 뽑기기계 코인팩 수학 |
 | 06 | [`docs/06-implementation-roadmap.md`](docs/06-implementation-roadmap.md) | Phase 1(오픈소스 스킬 & 품질 실증) → Phase 2(뽑기 웹 & 에디터) → Phase 3(글로벌 결제 & 성장) 실행 계획 |
 
+## Quickstart (CLI · MCP Server · Cross-LLM Skill)
+
+```bash
+# 1. Install Python engine + MCP server
+uv venv --python 3.10 .venv
+uv pip install -e . --python .venv/bin/python
+
+# 2. Run one-shot verified remix (Analyze -> Arrange -> Multi-Pass Beat/Pitch Verify)
+.venv/bin/h2i auto --sources friend.mp4 --mode melodic_instrument --preset ode_128 --out-dir ./out
+
+# 3. Install Cross-LLM Skill (Claude Code + OpenAI Codex + Gemini CLI)
+./skills/human-to-instrument-remix/scripts/install.sh
+
+# 4. Register MCP Server (Claude Code / Cursor / Codex)
+claude mcp add human-to-instrument -- "$(pwd)/.venv/bin/h2i-mcp"
+```
+
 ## Project Status
 
 - **Phase 0 (Research & Planning)**: Completed (2026-12-28)
-- **Phase 1 (Cross-LLM Skill & Verification Engine)**: Ready to build upon blueprint confirmation
+- **Phase 1 (`h2i-core` Engine + `h2i-mcp` Server + Cross-LLM Skill + Multi-Pass Verification)**: Built & verified (E2E pytest passing: beat ≤ 35ms, pitch ≤ 40¢)
+- **Phase 2 (Gacha Web App + Interactive Timeline Editor)**: Interactive prototype live at `prototype/index.html`

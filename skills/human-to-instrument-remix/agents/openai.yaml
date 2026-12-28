@@ -1,0 +1,6 @@
+interface:
+  display_name: "Human to Instrument Remix"
+  short_description: "Edit-only human video to musical instrument & music video remix engine with beat/pitch verification."
+  default_prompt: "Analyze my video clips, turn the person into a musical instrument matching the beat and pitch, verify beat/pitch accuracy, and output a music video MP4 + editable EDL."
+policy:
+  allow_implicit_invocation: true

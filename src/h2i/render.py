@@ -1,0 +1,353 @@
+"""Audio synthesis (pyworld MIT pitch tuning) and FFmpeg frame-accurate video rendering."""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+import numpy as np
+import pyworld as pw
+from scipy.signal import butter, sosfilt
+import soundfile as sf
+
+from h2i.presets import SR, midi_to_hz, render_preset_backing
+from h2i.schema import EDL, TimelineEvent
+
+
+ASPECT_SIZES = {
+    "9:16": (720, 1280),
+    "1:1": (720, 720),
+    "16:9": (1280, 720),
+}
+
+
+def _highpass_180(y: np.ndarray, sr: int = SR) -> np.ndarray:
+    if len(y) < 32:
+        return y
+    sos = butter(2, 180.0, btype="highpass", fs=sr, output="sos")
+    return sosfilt(sos, y).astype(np.float32)
+
+
+def _loop_or_trim(y: np.ndarray, target_len: int, fade_samples: int = 220) -> np.ndarray:
+    """Fit clip cleanly to target length with crossfade vowel sustain if shorter."""
+    if len(y) == 0 or target_len <= 0:
+        return np.zeros(max(1, target_len), dtype=np.float32)
+    if len(y) >= target_len:
+        out = y[:target_len].copy()
+    else:
+        # Crossfade-loop the stable middle 60% vowel core
+        n = len(y)
+        core_s = int(n * 0.2)
+        core_e = max(core_s + min(64, n - core_s), int(n * 0.85))
+        core = y[core_s:core_e]
+        if len(core) < 64:
+            core = y
+        xf = min(fade_samples, len(core) // 3)
+        out = y[:core_e].copy()
+        while len(out) < target_len:
+            if xf > 4 and len(out) >= xf and len(core) >= xf:
+                w = np.linspace(0.0, 1.0, xf, dtype=np.float32)
+                blended = out[-xf:] * (1.0 - w) + core[:xf] * w
+                out = np.concatenate([out[:-xf], blended, core[xf:]])
+            else:
+                out = np.concatenate([out, core])
+        out = out[:target_len]
+
+    # Tight 5ms fade-in/out to prevent clicks at cut boundaries
+    fi = min(int(SR * 0.005), len(out) // 4)
+    fo = min(int(SR * 0.010), len(out) // 3)
+    if fi > 1:
+        out[:fi] *= np.linspace(0.0, 1.0, fi, dtype=np.float32)
+    if fo > 1:
+        out[-fo:] *= np.linspace(1.0, 0.0, fo, dtype=np.float32)
+    return out.astype(np.float32)
+
+
+def _synth_event_audio(src_audio: np.ndarray, ev: TimelineEvent) -> np.ndarray:
+    s0 = max(0, int(ev.clip_start_ms * SR / 1000))
+    s1 = min(len(src_audio), max(s0 + int(SR * 0.04), int(ev.clip_end_ms * SR / 1000)))
+    raw = src_audio[s0:s1].astype(np.float32)
+    if len(raw) < int(SR * 0.03):
+        return np.zeros(max(1, int((ev.timeline_end_ms - ev.timeline_start_ms) * SR / 1000)), dtype=np.float32)
+
+    target_len = max(int(SR * 0.04), int((ev.timeline_end_ms - ev.timeline_start_ms) * SR / 1000))
+    if ev.visual_fx.reverse:
+        raw = raw[::-1].copy()
+
+    processed = raw
+    if ev.pitch_mode != "none" and (ev.target_midi is not None or abs(ev.pitch_shift_st) > 0.05):
+        y64 = raw.astype(np.float64)
+        f0_raw, t = pw.dio(y64, SR, f0_floor=70.0, f0_ceil=750.0, frame_period=5.0)
+        f0 = pw.stonemask(y64, f0_raw, t, SR)
+        sp = pw.cheaptrick(y64, f0, t, SR)
+        ap = pw.d4c(y64, f0, t, SR)
+        voiced_mask = f0 > 0
+
+        if np.any(voiced_mask):
+            target_hz = (
+                midi_to_hz(ev.target_midi)
+                if ev.target_midi is not None
+                else float(np.median(f0[voiced_mask])) * (2.0 ** (ev.pitch_shift_st / 12.0))
+            )
+            # Apply fine pitch_shift_st offset if target_midi is set AND manual micro-tune was patched
+            if ev.target_midi is not None and ev.source_f0_hz > 0:
+                base_expected = 12.0 * np.log2(target_hz / ev.source_f0_hz)
+                # Fold base_expected same way arrange.py does
+                while base_expected > 14.0:
+                    base_expected -= 12.0
+                while base_expected < -14.0:
+                    base_expected += 12.0
+                fine_st = ev.pitch_shift_st - base_expected
+                if abs(fine_st) <= 2.0:
+                    target_hz *= 2.0 ** (fine_st / 12.0)
+
+            new_f0 = f0.copy()
+            if ev.pitch_mode == "flatten_and_shift":
+                # Laser-accurate instrument pitch flattening on voiced frames
+                new_f0[voiced_mask] = target_hz
+            else:
+                # Preserve expressive speech intonation while shifting median pitch to target
+                med = float(np.median(f0[voiced_mask]))
+                ratio = target_hz / max(med, 1e-6)
+                new_f0[voiced_mask] = np.clip(f0[voiced_mask] * ratio, 65.0, 1200.0)
+
+            synth = pw.synthesize(new_f0, sp, ap, SR, frame_period=5.0)
+            processed = synth.astype(np.float32)
+
+    # Normalize clip energy cleanly before applying event gain
+    peak = float(np.max(np.abs(processed)) + 1e-9)
+    if peak > 1e-4:
+        processed = processed / peak * 0.68
+
+    if ev.pitch_mode != "none":
+        processed = _highpass_180(processed, SR)
+
+    out = _loop_or_trim(processed, target_len)
+    gain = float(10.0 ** (ev.gain_db / 20.0))
+    return (out * gain).astype(np.float32)
+
+
+def render_audio_mix(edl: EDL, out_dir: Path) -> tuple[Path, Path]:
+    """Render full stereo mix WAV and isolated lead stem WAV for Stage 1 verification."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    total_samples = int(np.ceil(edl.duration_ms * SR / 1000.0)) + SR // 5
+    mix_l = np.zeros(total_samples, dtype=np.float32)
+    mix_r = np.zeros(total_samples, dtype=np.float32)
+    lead_mono = np.zeros(total_samples, dtype=np.float32)
+
+    # Load source audio into RAM once
+    src_cache: dict[str, np.ndarray] = {}
+    for s in edl.sources:
+        y, _ = sf.read(s.audio_path, dtype="float32", always_2d=False)
+        if y.ndim > 1:
+            y = np.mean(y, axis=1)
+        src_cache[s.id] = y
+
+    # 1) Backing track
+    if edl.backing_track.type != "none":
+        if edl.backing_track.type == "preset" and edl.backing_track.preset_id:
+            loops = max(1, int(np.ceil(edl.duration_ms / max(1, int(4 * 4 * 60000 / edl.bpm)))))
+            bk_wav = render_preset_backing(edl.backing_track.preset_id, out_dir / "backing.wav", loops=loops)
+        elif edl.backing_track.path:
+            bk_wav = Path(edl.backing_track.path)
+        else:
+            bk_wav = None
+
+        if bk_wav and bk_wav.exists():
+            bk, bk_sr = sf.read(str(bk_wav), dtype="float32", always_2d=True)
+            if bk_sr != SR:
+                # Resample via ffmpeg if needed
+                resamp = out_dir / "backing_44k.wav"
+                subprocess.run(
+                    ["ffmpeg", "-y", "-i", str(bk_wav), "-ar", str(SR), "-ac", "2", str(resamp)],
+                    check=True, capture_output=True,
+                )
+                bk, _ = sf.read(str(resamp), dtype="float32", always_2d=True)
+            if bk.shape[1] == 1:
+                bk = np.repeat(bk, 2, axis=1)
+            bk_gain = float(10.0 ** (edl.backing_track.gain_db / 20.0))
+            off = int(edl.backing_track.beat_offset_ms * SR / 1000)
+            s_dst = max(0, off)
+            s_src = max(0, -off)
+            n = min(total_samples - s_dst, len(bk) - s_src)
+            if n > 0:
+                mix_l[s_dst: s_dst + n] += bk[s_src: s_src + n, 0] * bk_gain
+                mix_r[s_dst: s_dst + n] += bk[s_src: s_src + n, 1] * bk_gain
+
+    # 2) Synthesize and place every human instrument event
+    for tr in edl.tracks:
+        is_lead = tr.role in ("melody", "phrase")
+        for ev in tr.events:
+            src_y = src_cache.get(ev.source_id)
+            if src_y is None:
+                continue
+            seg = _synth_event_audio(src_y, ev)
+            start_s = max(0, int(round(ev.timeline_start_ms * SR / 1000.0)))
+            end_s = min(total_samples, start_s + len(seg))
+            if end_s <= start_s:
+                continue
+            clipped = seg[: end_s - start_s]
+            pan = float(np.clip(ev.pan, -1.0, 1.0))
+            gl = np.sqrt(0.5 * (1.0 - pan))
+            gr = np.sqrt(0.5 * (1.0 + pan))
+            mix_l[start_s:end_s] += clipped * gl
+            mix_r[start_s:end_s] += clipped * gr
+            if is_lead:
+                lead_mono[start_s:end_s] += clipped
+
+    # Trim exact duration + soft-knee master limiter (-0.8 dBTP)
+    exact_n = int(round(edl.duration_ms * SR / 1000.0))
+    stereo = np.stack([mix_l[:exact_n], mix_r[:exact_n]], axis=1)
+    peak = float(np.max(np.abs(stereo)) + 1e-9)
+    if peak > 0.85:
+        stereo = np.tanh(stereo / peak * 1.15) * 0.90
+    else:
+        stereo = np.clip(stereo, -0.92, 0.92)
+
+    mix_path = out_dir / "mix.wav"
+    lead_path = out_dir / "lead_stem.wav"
+    sf.write(str(mix_path), stereo, SR, subtype="PCM_16")
+    sf.write(str(lead_path), np.clip(lead_mono[:exact_n], -0.95, 0.95), SR, subtype="PCM_16")
+    return mix_path, lead_path
+
+
+def _render_panel_video(edl: EDL, track_idx: int, out_mp4: Path, panel_w: int, panel_h: int) -> Path:
+    """Render one track's sequence of visual clips cleanly via FFmpeg concat."""
+    tr = edl.tracks[track_idx]
+    src_map = {s.id: s for s in edl.sources}
+    seg_dir = out_mp4.parent / f"segs_{tr.id}"
+    seg_dir.mkdir(parents=True, exist_ok=True)
+    concat_lines: list[str] = []
+
+    events = sorted(tr.events, key=lambda e: e.timeline_start_ms)
+    cursor_ms = 0
+    seg_counter = 0
+
+    def _add_black(dur_ms: int) -> None:
+        nonlocal seg_counter
+        if dur_ms < 20:
+            return
+        seg_counter += 1
+        p = seg_dir / f"seg_{seg_counter:04d}.mp4"
+        subprocess.run([
+            "ffmpeg", "-y", "-f", "lavfi",
+            "-i", f"color=c=0x10131c:s={panel_w}x{panel_h}:r=30:d={dur_ms / 1000.0:.3f}",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-an", str(p),
+        ], check=True, capture_output=True)
+        concat_lines.append(f"file '{p.resolve()}'")
+
+    for ev in events:
+        if ev.timeline_start_ms > cursor_ms + 25:
+            _add_black(ev.timeline_start_ms - cursor_ms)
+            cursor_ms = ev.timeline_start_ms
+
+        dur_ms = max(40, ev.timeline_end_ms - cursor_ms)
+        if dur_ms <= 0:
+            continue
+        src = src_map.get(ev.source_id)
+        if not src or not src.has_video:
+            _add_black(dur_ms)
+            cursor_ms += dur_ms
+            continue
+
+        seg_counter += 1
+        p = seg_dir / f"seg_{seg_counter:04d}.mp4"
+        clip_dur_s = max(0.05, (ev.clip_end_ms - ev.clip_start_ms) / 1000.0)
+        target_dur_s = dur_ms / 1000.0
+        pts_factor = np.clip(target_dur_s / clip_dur_s, 0.35, 3.0)
+
+        vf_parts = [
+            f"setpts={pts_factor:.4f}*PTS",
+            f"scale={int(panel_w * ev.visual_fx.zoom_punch)}:{int(panel_h * ev.visual_fx.zoom_punch)}:force_original_aspect_ratio=increase",
+            f"crop={panel_w}:{panel_h}",
+        ]
+        if ev.visual_fx.flip_h:
+            vf_parts.append("hflip")
+        if ev.visual_fx.reverse:
+            vf_parts.append("reverse")
+        vf_parts.append("fps=30")
+
+        subprocess.run([
+            "ffmpeg", "-y",
+            "-ss", f"{ev.clip_start_ms / 1000.0:.3f}",
+            "-t", f"{clip_dur_s:.3f}",
+            "-i", src.path,
+            "-vf", ",".join(vf_parts),
+            "-t", f"{target_dur_s:.3f}",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-an",
+            str(p),
+        ], check=True, capture_output=True)
+        concat_lines.append(f"file '{p.resolve()}'")
+        cursor_ms += dur_ms
+
+    if cursor_ms < edl.duration_ms - 25:
+        _add_black(edl.duration_ms - cursor_ms)
+
+    concat_txt = seg_dir / "concat.txt"
+    concat_txt.write_text("\n".join(concat_lines) + "\n", encoding="utf-8")
+    subprocess.run([
+        "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(concat_txt),
+        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+        "-t", f"{edl.duration_ms / 1000.0:.3f}", "-an", str(out_mp4),
+    ], check=True, capture_output=True)
+    return out_mp4
+
+
+def render_edl(edl: EDL, out_mp4: Path, work_dir: Path | None = None) -> dict[str, Path]:
+    """Render full audio+video music video MP4 plus diagnostic stems."""
+    out_mp4 = out_mp4.resolve()
+    out_mp4.parent.mkdir(parents=True, exist_ok=True)
+    wdir = (work_dir or (out_mp4.parent / "_render_tmp")).resolve()
+    wdir.mkdir(parents=True, exist_ok=True)
+
+    mix_wav, lead_wav = render_audio_mix(edl, wdir)
+    canvas_w, canvas_h = ASPECT_SIZES[edl.aspect_ratio]
+
+    # Render each track into its panel, then composite onto the master canvas
+    panel_files: list[tuple[Path, int, int]] = []
+    for idx, tr in enumerate(edl.tracks):
+        pw_px = max(64, int(round(tr.panel.w * canvas_w)) // 2 * 2)
+        ph_px = max(64, int(round(tr.panel.h * canvas_h)) // 2 * 2)
+        px = int(round(tr.panel.x * canvas_w))
+        py = int(round(tr.panel.y * canvas_h))
+        p_mp4 = _render_panel_video(edl, idx, wdir / f"panel_{idx}_{tr.id}.mp4", pw_px, ph_px)
+        panel_files.append((p_mp4, px, py))
+
+    dur_s = edl.duration_ms / 1000.0
+    cmd = [
+        "ffmpeg", "-y",
+        "-f", "lavfi", "-i", f"color=c=0x0b0d12:s={canvas_w}x{canvas_h}:r=30:d={dur_s:.3f}",
+    ]
+    for p_mp4, _, _ in panel_files:
+        cmd.extend(["-i", str(p_mp4)])
+    cmd.extend(["-i", str(mix_wav)])
+
+    audio_input_idx = 1 + len(panel_files)
+    fc_lines: list[str] = []
+    prev = "[0:v]"
+    for i, (_, px, py) in enumerate(panel_files):
+        inp = f"[{i + 1}:v]"
+        out_label = f"[v{i}]" if i < len(panel_files) - 1 else "[vout]"
+        fc_lines.append(f"{prev}{inp}overlay={px}:{py}:shortest=0{out_label}")
+        prev = out_label
+
+    if not fc_lines:
+        fc_lines = ["[0:v]null[vout]"]
+
+    cmd.extend([
+        "-filter_complex", ";".join(fc_lines),
+        "-map", "[vout]",
+        "-map", f"{audio_input_idx}:a",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "192k",
+        "-t", f"{dur_s:.3f}",
+        "-movflags", "+faststart",
+        str(out_mp4),
+    ])
+    subprocess.run(cmd, check=True, capture_output=True)
+
+    return {
+        "video": out_mp4,
+        "mix_wav": mix_wav,
+        "lead_wav": lead_wav,
+        "work_dir": wdir,
+    }
