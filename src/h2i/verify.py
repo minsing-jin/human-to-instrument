@@ -292,10 +292,9 @@ def render_and_verify_loop(
             last_artifacts["lead_wav"],
             out_dir=pass_dir,
         )
-        if last_report.passed or p_idx == max_passes:
+        has_fixable_errors = any(i.kind in ("beat_drift", "pitch_error", "clipping") for i in last_report.issues)
+        if (last_report.passed and not has_fixable_errors) or p_idx == max_passes:
             break
-
-        # Build deterministic surgical patches from measured Stage 1 issues
         patches: list[dict] = []
         ev_lookup = {ev.id: ev for tr in cur_edl.tracks for ev in tr.events}
         for issue in last_report.issues:

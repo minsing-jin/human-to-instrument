@@ -78,7 +78,7 @@ def analyze_video_sources(
 def create_remix_edl(
     bank_path: str,
     out_edl_path: str,
-    mode: Literal["dialogue_musical", "melodic_instrument", "flow_mashup"] = "melodic_instrument",
+    mode: Literal["rap_beat", "dialogue_musical", "melodic_instrument", "flow_mashup"] = "rap_beat",
     preset_id: str | None = None,
     aspect_ratio: Literal["9:16", "1:1", "16:9"] = "9:16",
     loops: int = 1,
@@ -151,12 +151,13 @@ def render_and_verify_remix(
 def auto_human_to_instrument(
     source_paths: list[str],
     out_dir: str,
-    mode: Literal["dialogue_musical", "melodic_instrument", "flow_mashup"] = "melodic_instrument",
+    mode: Literal["rap_beat", "dialogue_musical", "melodic_instrument", "flow_mashup"] = "rap_beat",
     preset_id: str | None = None,
     reference_music_path: str | None = None,
     aspect_ratio: Literal["9:16", "1:1", "16:9"] = "9:16",
     loops: int = 1,
     max_passes: int = 3,
+    enable_stt: bool = True,
 ) -> str:
     """One-shot end-to-end tool: analyze -> arrange -> multi-pass verified render -> diagnostic PNGs."""
     odir = Path(out_dir).resolve()
@@ -164,6 +165,7 @@ def auto_human_to_instrument(
         [Path(p) for p in source_paths],
         odir,
         music_path=Path(reference_music_path) if reference_music_path else None,
+        enable_stt=enable_stt,
     )
     edl = generate_edl(bank, mode=mode, preset_id=preset_id, aspect_ratio=aspect_ratio, loops=loops)
     final_edl, report, artifacts = render_and_verify_loop(

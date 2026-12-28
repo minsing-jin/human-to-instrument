@@ -6,7 +6,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 
-RemixMode = Literal["dialogue_musical", "melodic_instrument", "flow_mashup"]
+RemixMode = Literal["rap_beat", "dialogue_musical", "melodic_instrument", "flow_mashup"]
 ClipRole = Literal["phrase", "vowel", "percussion"]
 TrackRole = Literal["melody", "phrase", "bass", "percussion"]
 PitchMode = Literal["flatten_and_shift", "preserve_contour", "none"]
@@ -85,6 +85,7 @@ class TimelineEvent(BaseModel):
     target_midi: int | None = None
     pitch_mode: PitchMode = "preserve_contour"
     pitch_shift_st: float = 0.0
+    fit_duration: bool = False
     gain_db: float = 0.0
     pan: float = 0.0
     visual_fx: VisualFX = Field(default_factory=VisualFX)

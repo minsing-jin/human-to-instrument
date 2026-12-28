@@ -35,7 +35,7 @@ def main(argv: list[str] | None = None) -> int:
     # arrange
     p_ar = sub.add_parser("arrange", help="Generate an initial Canonical EDL JSON from a ClipBank")
     p_ar.add_argument("--bank", required=True, help="Path to clip_bank.json")
-    p_ar.add_argument("--mode", choices=["dialogue_musical", "melodic_instrument", "flow_mashup"], default="melodic_instrument")
+    p_ar.add_argument("--mode", choices=["rap_beat", "dialogue_musical", "melodic_instrument", "flow_mashup"], default="rap_beat")
     p_ar.add_argument("--preset", default=None, help="Preset ID (funk_130, musical_110, ytpmv_150, boombap_95, ode_128)")
     p_ar.add_argument("--aspect", choices=["9:16", "1:1", "16:9"], default="9:16")
     p_ar.add_argument("--loops", type=int, default=1)
@@ -65,11 +65,12 @@ def main(argv: list[str] | None = None) -> int:
     p_au = sub.add_parser("auto", help="End-to-end analyze -> arrange -> multi-pass verified render")
     p_au.add_argument("--sources", nargs="+", required=True)
     p_au.add_argument("--music", default=None)
-    p_au.add_argument("--mode", choices=["dialogue_musical", "melodic_instrument", "flow_mashup"], default="melodic_instrument")
+    p_au.add_argument("--mode", choices=["rap_beat", "dialogue_musical", "melodic_instrument", "flow_mashup"], default="rap_beat")
     p_au.add_argument("--preset", default=None)
     p_au.add_argument("--aspect", choices=["9:16", "1:1", "16:9"], default="9:16")
     p_au.add_argument("--loops", type=int, default=1)
     p_au.add_argument("--max-passes", type=int, default=3)
+    p_au.add_argument("--stt", action="store_true", help="Enable faster-whisper speech/caption extraction")
     p_au.add_argument("--out-dir", required=True)
 
     args = parser.parse_args(argv)
@@ -142,6 +143,7 @@ def main(argv: list[str] | None = None) -> int:
             [Path(p) for p in args.sources],
             out_dir,
             music_path=Path(args.music) if args.music else None,
+            enable_stt=args.stt,
         )
         edl = generate_edl(bank, mode=args.mode, preset_id=args.preset, aspect_ratio=args.aspect, loops=args.loops)
         final_edl, report, artifacts = render_and_verify_loop(

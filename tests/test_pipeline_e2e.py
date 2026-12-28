@@ -99,11 +99,17 @@ def test_melodic_instrument_pipeline_passes_beat_and_pitch_gates(tmp_path: Path)
     assert patched.tracks[0].events[0].pitch_shift_st == 3.0
 
 
-def test_dialogue_and_flow_modes_render_cleanly(tmp_path: Path) -> None:
+def test_dialogue_flow_and_rap_beat_modes_render_cleanly(tmp_path: Path) -> None:
     src_mp4 = _make_synthetic_human_video(tmp_path / "friend.mp4")
-    bank = analyze_sources([src_mp4], tmp_path / "bank", extract_thumbs=False)
+    from h2i.presets import render_preset_backing
+    user_beat = render_preset_backing("boombap_95", tmp_path / "user_rap_beat.wav", loops=2)
+    bank = analyze_sources([src_mp4], tmp_path / "bank", music_path=user_beat, extract_thumbs=False)
 
-    for mode, preset in [("dialogue_musical", "musical_110"), ("flow_mashup", "funk_130")]:
+    for mode, preset in [
+        ("rap_beat", None),
+        ("dialogue_musical", "musical_110"),
+        ("flow_mashup", "funk_130"),
+    ]:
         edl = generate_edl(bank, mode=mode, preset_id=preset, aspect_ratio="1:1", loops=1)
         out_mp4 = tmp_path / f"{mode}.mp4"
         _, report, _ = render_and_verify_loop(edl, out_mp4, work_dir=tmp_path / f"w_{mode}", max_passes=2)

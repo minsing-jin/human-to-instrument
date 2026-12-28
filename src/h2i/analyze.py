@@ -127,27 +127,52 @@ def _segment_audio(y: np.ndarray, sr: int = SR) -> list[tuple[int, int]]:
     return dedup
 
 
-def _try_transcribe_words(wav_path: Path) -> list[dict]:
-    """Optional faster-whisper word timestamps; returns [] cleanly if not installed."""
+_WHISPER_MODEL = None
+
+
+def _try_transcribe_speech(wav_path: Path) -> tuple[list[dict], list[tuple[int, int, str]]]:
+    """Optional faster-whisper transcription returning (words, natural_phrases)."""
+    global _WHISPER_MODEL
     try:
         from faster_whisper import WhisperModel  # type: ignore
     except Exception:
-        return []
+        return [], []
     try:
-        model = WhisperModel("tiny", device="cpu", compute_type="int8")
-        segs, _ = model.transcribe(str(wav_path), word_timestamps=True)
-        words = []
+        if _WHISPER_MODEL is None:
+            _WHISPER_MODEL = WhisperModel("base", device="cpu", compute_type="int8")
+        segs, _ = _WHISPER_MODEL.transcribe(str(wav_path), word_timestamps=True, vad_filter=True)
+        words: list[dict] = []
+        phrases: list[tuple[int, int, str]] = []
         for seg in segs:
+            txt = (seg.text or "").strip()
+            s_ms = int(seg.start * 1000)
+            e_ms = int(seg.end * 1000)
+            if txt and 220 <= (e_ms - s_ms) <= 3200:
+                phrases.append((s_ms, e_ms, txt))
             for w in getattr(seg, "words", None) or []:
-                words.append({
-                    "start_ms": int(w.start * 1000),
-                    "end_ms": int(w.end * 1000),
-                    "text": w.word.strip(),
-                })
-        return words
+                wt = (w.word or "").strip()
+                if wt:
+                    words.append({
+                        "start_ms": int(w.start * 1000),
+                        "end_ms": int(w.end * 1000),
+                        "text": wt,
+                    })
+            # Also carve punchy 2-4 word sub-clauses (0.5s - 1.8s) ideal for rap bars
+            seg_words = [w for w in (getattr(seg, "words", None) or []) if (w.word or "").strip()]
+            i = 0
+            while i < len(seg_words):
+                ws = int(seg_words[i].start * 1000)
+                j = i
+                while j + 1 < len(seg_words) and (int(seg_words[j + 1].end * 1000) - ws) <= 1450:
+                    j += 1
+                we = int(seg_words[j].end * 1000)
+                sub_txt = " ".join((w.word or "").strip() for w in seg_words[i: j + 1]).strip()
+                if sub_txt and 320 <= (we - ws) <= 1650:
+                    phrases.append((ws, we, sub_txt))
+                i = j + 1
+        return words, phrases
     except Exception:
-        return []
-
+        return [], []
 
 def analyze_reference_music(music_path: Path, work_dir: Path) -> MusicAnalysis:
     wav = extract_audio_wav(music_path, work_dir / f"ref_music_{music_path.stem}.wav")
@@ -233,8 +258,15 @@ def analyze_sources(
             has_video=has_video,
         ))
 
-        words = _try_transcribe_words(wav_path) if enable_stt else []
-        segments = _segment_audio(y, sr)
+        words, stt_phrases = _try_transcribe_speech(wav_path) if enable_stt else ([], [])
+        raw_segments = _segment_audio(y, sr)
+        phrase_text_map: dict[tuple[int, int], str] = {}
+        segments: list[tuple[int, int]] = list(raw_segments)
+        for ps, pe, ptxt in stt_phrases:
+            phrase_text_map[(ps, pe)] = ptxt
+            if not any(abs(ps - a) < 50 and abs(pe - b) < 50 for a, b in segments):
+                segments.append((ps, pe))
+        segments.sort()
 
         # Fallback: if audio was continuous without silence gaps, slice evenly
         if not segments and len(y) > sr * 0.2:
@@ -269,9 +301,12 @@ def analyze_sources(
             core_dur = ve_ms - vs_ms
 
             # Classify clip role for musical instrument assignment
-            if core_dur <= 210 and (f0_conf < 0.35 or zcr > 0.12):
+            exact_phrase_text = phrase_text_map.get((s_ms, e_ms), "")
+            if exact_phrase_text and core_dur >= 260:
+                role = "phrase"
+            elif core_dur <= 210 and (f0_conf < 0.35 or zcr > 0.12):
                 role = "percussion"
-            elif f0_conf >= 0.38 and f0_hz >= 75.0 and core_dur <= 750:
+            elif f0_conf >= 0.38 and f0_hz >= 75.0 and core_dur <= 620:
                 role = "vowel"
             elif core_dur >= 280:
                 role = "phrase"
@@ -284,8 +319,7 @@ def analyze_sources(
                 w["text"] for w in words
                 if w["end_ms"] > s_ms and w["start_ms"] < e_ms
             ]
-            label = " ".join(matched_words).strip() or f"{role}_{c_idx + 1}"
-
+            label = exact_phrase_text or " ".join(matched_words).strip() or f"{role}_{c_idx + 1}"
             clip_id = f"{src_id}_c{c_idx + 1:03d}"
             thumb = None
             if extract_thumbs and has_video and c_idx < 24:

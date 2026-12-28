@@ -45,6 +45,21 @@ def _pitch_shift_for(clip: ClipCandidate, target_midi: int) -> float:
         diff += 12.0
     return round(diff, 2)
 
+def _interleave_by_source(clips: list[ClipCandidate]) -> list[ClipCandidate]:
+    """Ensure clips from all input videos (e.g., 3 Gamst videos) alternate evenly."""
+    buckets: dict[str, list[ClipCandidate]] = {}
+    for c in clips:
+        buckets.setdefault(c.source_id, []).append(c)
+    out: list[ClipCandidate] = []
+    keys = list(buckets.keys())
+    idx = 0
+    while any(buckets.values()):
+        k = keys[idx % len(keys)]
+        if buckets[k]:
+            out.append(buckets[k].pop(0))
+        idx += 1
+    return out
+
 
 def generate_edl(
     bank: ClipBank,
@@ -58,6 +73,7 @@ def generate_edl(
         raise ValueError("ClipBank has zero usable clips. Check input audio volume/content.")
 
     default_preset = {
+        "rap_beat": "boombap_95",
         "dialogue_musical": "musical_110",
         "melodic_instrument": "ytpmv_150",
         "flow_mashup": "funk_130",
@@ -69,22 +85,123 @@ def generate_edl(
 
     use_user_music = bank.reference_music is not None
     bpm = bank.reference_music.bpm if use_user_music else preset.bpm
-    step_ms = (60.0 / bpm / 4.0) * 1000.0  # 16th-note grid
+    beat_ms = (60.0 / bpm) * 1000.0
+    step_ms = beat_ms / 4.0  # 16th-note grid
 
     if use_user_music and bank.reference_music:
-        duration_ms = min(bank.reference_music.duration_ms, int(preset.bars * 16 * step_ms * loops))
-        backing = BackingTrack(type="user", path=bank.reference_music.path, gain_db=-4.5)
+        # For user-supplied music, span the actual music duration (up to 30s default or loops * 4 bars)
+        target_bars_ms = int(round(preset.bars * 4 * beat_ms * max(loops, 2 if mode == "rap_beat" else loops)))
+        duration_ms = min(bank.reference_music.duration_ms, max(target_bars_ms, min(bank.reference_music.duration_ms, 22000)))
+        backing = BackingTrack(type="user", path=bank.reference_music.path, gain_db=-5.0)
     else:
         duration_ms = int(round(preset.bars * 16 * step_ms * loops))
         backing = BackingTrack(type="preset", preset_id=pid, gain_db=-4.5)
 
-    vowels = _pick_clips(bank, "vowel")
-    phrases = _pick_clips(bank, "phrase")
-    percs = _pick_clips(bank, "percussion")
+    vowels = _interleave_by_source(_pick_clips(bank, "vowel"))
+    phrases = _interleave_by_source(_pick_clips(bank, "phrase"))
+    percs = _interleave_by_source(_pick_clips(bank, "percussion"))
 
     tracks: list[Track] = []
     captions: list[Caption] = []
 
+    if mode == "rap_beat":
+        # Mode R ("말하는데 비트를 깔면 / 경매인 랩 배틀"):
+        # Lock natural energetic speech phrases from ALL input videos directly onto the real music beat grid!
+        if use_user_music and bank.reference_music and len(bank.reference_music.beat_times_ms) >= 8:
+            beats = [b for b in bank.reference_music.beat_times_ms if b < duration_ms - 300]
+        else:
+            beats = [int(round(i * beat_ms)) for i in range(int(duration_ms / beat_ms))]
+
+        # Prefer punchy phrases (350ms..1900ms, loudest first, interleaved across all input videos)
+        rap_pool = [c for c in phrases if 320 <= c.duration_ms <= 2200]
+        if len(rap_pool) < 4:
+            rap_pool = list(phrases)
+        # Prefer clips with real transcribed speech text when available
+        with_text = [c for c in rap_pool if c.text and not c.text.startswith(("phrase_", "vowel_", "percussion_"))]
+        if len(with_text) >= 4:
+            rap_pool = _interleave_by_source(with_text)
+        short_hits = _interleave_by_source([c for c in bank.clips if 90 <= c.duration_ms <= 340] or vowels)
+
+        rap_events: list[TimelineEvent] = []
+        ev_num = 0
+        b_idx = 0
+        clip_cursor = 0
+        bar_num = 0
+
+        while b_idx + 2 < len(beats):
+            bar_num += 1
+            t0 = beats[b_idx]
+            # Every 4th slot, insert a hyped hip-hop 2-beat stutter turnaround ("어-어-어!")
+            if bar_num % 4 == 0 and b_idx + 2 < len(beats):
+                hit = short_hits[clip_cursor % len(short_hits)]
+                clip_cursor += 1
+                sub_beat = max(120, (beats[b_idx + 1] - beats[b_idx]) // 2)
+                for s in range(4):
+                    ev_num += 1
+                    st0 = t0 + s * sub_beat
+                    st1 = min(duration_ms, st0 + sub_beat - 10)
+                    rap_events.append(TimelineEvent(
+                        id=f"rap_{ev_num:03d}",
+                        source_id=hit.source_id,
+                        clip_id=hit.id,
+                        clip_start_ms=hit.vowel_start_ms,
+                        clip_end_ms=min(hit.vowel_end_ms, hit.vowel_start_ms + max(110, sub_beat)),
+                        timeline_start_ms=st0,
+                        timeline_end_ms=st1,
+                        text=hit.text,
+                        source_f0_hz=hit.f0_hz,
+                        target_midi=None,
+                        pitch_mode="none",
+                        pitch_shift_st=0.0,
+                        fit_duration=False,
+                        gain_db=2.0,
+                        visual_fx=VisualFX(flip_h=(s % 2 == 1), zoom_punch=1.14),
+                    ))
+                b_idx += 2
+                continue
+
+            clip = rap_pool[clip_cursor % len(rap_pool)]
+            clip_cursor += 1
+            # Choose 2-beat or 3-beat pocket matching the phrase's natural length
+            span_beats = 3 if (clip.duration_ms > beat_ms * 2.1 and b_idx + 3 < len(beats)) else 2
+            t1 = min(duration_ms, beats[b_idx + span_beats] - 15)
+            slot_ms = max(250, t1 - t0)
+            ev_num += 1
+            rap_events.append(TimelineEvent(
+                id=f"rap_{ev_num:03d}",
+                source_id=clip.source_id,
+                clip_id=clip.id,
+                clip_start_ms=clip.vowel_start_ms,
+                clip_end_ms=min(clip.end_ms, clip.vowel_start_ms + min(clip.duration_ms + 80, int(slot_ms * 1.28))),
+                timeline_start_ms=t0,
+                timeline_end_ms=t1,
+                text=clip.text,
+                source_f0_hz=clip.f0_hz,
+                target_midi=None,
+                pitch_mode="none",
+                pitch_shift_st=0.0,
+                fit_duration=True,
+                gain_db=2.5,
+                visual_fx=VisualFX(flip_h=(bar_num % 3 == 0), zoom_punch=1.08),
+            ))
+            if clip.text and not clip.text.startswith(("phrase_", "vowel_", "percussion_")):
+                captions.append(Caption(start_ms=t0, end_ms=t1, text=clip.text, style="impact_pop"))
+            b_idx += span_beats
+
+        tracks = [
+            Track(id="rap_lead", role="phrase", panel=PanelRect(x=0.0, y=0.0, w=1.0, h=1.0), events=rap_events),
+        ]
+        return EDL(
+            mode=mode,
+            bpm=round(bpm, 2),
+            key="Natural Speech",
+            aspect_ratio=aspect_ratio,
+            duration_ms=duration_ms,
+            sources=bank.sources,
+            backing_track=backing,
+            tracks=tracks,
+            captions=captions,
+        )
     if mode == "melodic_instrument":
         # Mode B (함정카드 / YTPMV): 2x2 Multi-panel instrument ensemble
         lead_clip = vowels[0]

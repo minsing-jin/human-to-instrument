@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import subprocess
 from pathlib import Path
+import librosa
 import numpy as np
+from PIL import Image, ImageDraw, ImageFont
 import pyworld as pw
 from scipy.signal import butter, sosfilt
 import soundfile as sf
@@ -116,15 +118,32 @@ def _synth_event_audio(src_audio: np.ndarray, ev: TimelineEvent) -> np.ndarray:
     # Normalize clip energy cleanly before applying event gain
     peak = float(np.max(np.abs(processed)) + 1e-9)
     if peak > 1e-4:
-        processed = processed / peak * 0.68
+        processed = processed / peak * 0.72
 
-    if ev.pitch_mode != "none":
-        processed = _highpass_180(processed, SR)
+    # Always clean sub-150Hz mic rumble so human voice cuts cleanly above the beat's kick/bass
+    processed = _highpass_180(processed, SR)
 
-    out = _loop_or_trim(processed, target_len)
+    if ev.fit_duration and ev.pitch_mode == "none":
+        ratio = len(processed) / max(1, target_len)
+        if 1.04 < ratio <= 1.45:
+            processed = librosa.effects.time_stretch(processed, rate=float(ratio)).astype(np.float32)
+        if len(processed) >= target_len:
+            out = processed[:target_len].copy()
+        else:
+            out = np.zeros(target_len, dtype=np.float32)
+            out[: len(processed)] = processed
+        fi = min(int(SR * 0.005), len(processed) // 4)
+        fo = min(int(SR * 0.012), len(processed) // 3)
+        if fi > 1:
+            out[:fi] *= np.linspace(0.0, 1.0, fi, dtype=np.float32)
+        end_p = min(len(processed), target_len)
+        if fo > 1 and end_p >= fo:
+            out[end_p - fo: end_p] *= np.linspace(1.0, 0.0, fo, dtype=np.float32)
+    else:
+        out = _loop_or_trim(processed, target_len)
+
     gain = float(10.0 ** (ev.gain_db / 20.0))
     return (out * gain).astype(np.float32)
-
 
 def render_audio_mix(edl: EDL, out_dir: Path) -> tuple[Path, Path]:
     """Render full stereo mix WAV and isolated lead stem WAV for Stage 1 verification."""
@@ -255,27 +274,54 @@ def _render_panel_video(edl: EDL, track_idx: int, out_mp4: Path, panel_w: int, p
         target_dur_s = dur_ms / 1000.0
         pts_factor = np.clip(target_dur_s / clip_dur_s, 0.35, 3.0)
 
-        vf_parts = [
-            f"setpts={pts_factor:.4f}*PTS",
-            f"scale={int(panel_w * ev.visual_fx.zoom_punch)}:{int(panel_h * ev.visual_fx.zoom_punch)}:force_original_aspect_ratio=increase",
-            f"crop={panel_w}:{panel_h}",
-        ]
-        if ev.visual_fx.flip_h:
-            vf_parts.append("hflip")
-        if ev.visual_fx.reverse:
-            vf_parts.append("reverse")
-        vf_parts.append("fps=30")
+        src_ar = src.width / max(1, src.height)
+        panel_ar = panel_w / max(1, panel_h)
+        need_letterbox = (src_ar / max(0.01, panel_ar)) > 1.45
 
-        subprocess.run([
-            "ffmpeg", "-y",
-            "-ss", f"{ev.clip_start_ms / 1000.0:.3f}",
-            "-t", f"{clip_dur_s:.3f}",
-            "-i", src.path,
-            "-vf", ",".join(vf_parts),
-            "-t", f"{target_dur_s:.3f}",
-            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-an",
-            str(p),
-        ], check=True, capture_output=True)
+        if need_letterbox:
+            flip_f = ",hflip" if ev.visual_fx.flip_h else ""
+            rev_f = ",reverse" if ev.visual_fx.reverse else ""
+            zw = int(panel_w * ev.visual_fx.zoom_punch) // 2 * 2
+            zh = int(panel_h * ev.visual_fx.zoom_punch) // 2 * 2
+            fg_w = int(panel_w * min(1.06, ev.visual_fx.zoom_punch)) // 2 * 2
+            fc = (
+                f"[0:v]setpts={pts_factor:.4f}*PTS{flip_f}{rev_f},fps=30,split=2[bg][fg];"
+                f"[bg]scale={zw}:{zh}:force_original_aspect_ratio=increase,crop={panel_w}:{panel_h},boxblur=18:2[bgb];"
+                f"[fg]scale={fg_w}:-2:force_original_aspect_ratio=decrease[fgs];"
+                f"[bgb][fgs]overlay=(W-w)/2:(H-h)/2:shortest=1[v]"
+            )
+            subprocess.run([
+                "ffmpeg", "-y",
+                "-ss", f"{ev.clip_start_ms / 1000.0:.3f}",
+                "-t", f"{clip_dur_s:.3f}",
+                "-i", src.path,
+                "-filter_complex", fc, "-map", "[v]",
+                "-t", f"{target_dur_s:.3f}",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-an",
+                str(p),
+            ], check=True, capture_output=True)
+        else:
+            vf_parts = [
+                f"setpts={pts_factor:.4f}*PTS",
+                f"scale={int(panel_w * ev.visual_fx.zoom_punch)}:{int(panel_h * ev.visual_fx.zoom_punch)}:force_original_aspect_ratio=increase",
+                f"crop={panel_w}:{panel_h}",
+            ]
+            if ev.visual_fx.flip_h:
+                vf_parts.append("hflip")
+            if ev.visual_fx.reverse:
+                vf_parts.append("reverse")
+            vf_parts.append("fps=30")
+
+            subprocess.run([
+                "ffmpeg", "-y",
+                "-ss", f"{ev.clip_start_ms / 1000.0:.3f}",
+                "-t", f"{clip_dur_s:.3f}",
+                "-i", src.path,
+                "-vf", ",".join(vf_parts),
+                "-t", f"{target_dur_s:.3f}",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-an",
+                str(p),
+            ], check=True, capture_output=True)
         concat_lines.append(f"file '{p.resolve()}'")
         cursor_ms += dur_ms
 
@@ -291,6 +337,74 @@ def _render_panel_video(edl: EDL, track_idx: int, out_mp4: Path, panel_w: int, p
     ], check=True, capture_output=True)
     return out_mp4
 
+def _load_caption_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    for candidate in (
+        "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+        "/System/Library/Fonts/Supplemental/AppleGothic.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Bold.ttc",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    ):
+        if Path(candidate).exists():
+            try:
+                return ImageFont.truetype(candidate, size=size)
+            except Exception:
+                continue
+    return ImageFont.load_default()
+
+
+def _render_caption_pngs(
+    edl: EDL, out_dir: Path, canvas_w: int, canvas_h: int
+) -> list[tuple[Path, float, float]]:
+    """Render crisp transparent Korean caption PNGs (works on every FFmpeg without libass/freetype)."""
+    if not edl.captions:
+        return []
+    cap_dir = out_dir / "cap_pngs"
+    cap_dir.mkdir(parents=True, exist_ok=True)
+    font = _load_caption_font(max(34, int(canvas_w * 0.068)))
+    overlays: list[tuple[Path, float, float]] = []
+    max_w = int(canvas_w * 0.90)
+
+    for idx, cap in enumerate(edl.captions[:40]):
+        txt = cap.text.replace("\n", " ").strip()
+        if not txt:
+            continue
+        # Filter repetitive single-char STT hallucinations (e.g. "c c c c c")
+        toks = txt.split()
+        if len(toks) >= 5 and len(set(toks)) <= 2:
+            txt = " ".join(toks[:2]) + "!!"
+        if len(txt) > 22:
+            txt = txt[:22].rstrip() + "…"
+        img = Image.new("RGBA", (canvas_w, int(canvas_h * 0.16)), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
+        bbox = draw.textbbox((0, 0), txt, font=font, stroke_width=5)
+        tw = bbox[2] - bbox[0]
+        th = bbox[3] - bbox[1]
+        use_font = font
+        if tw > max_w:
+            scaled = max(24, int(font.size * max_w / max(1, tw))) if hasattr(font, "size") else 28
+            use_font = _load_caption_font(scaled)
+            bbox = draw.textbbox((0, 0), txt, font=use_font, stroke_width=4)
+            tw = bbox[2] - bbox[0]
+            th = bbox[3] - bbox[1]
+        x = (canvas_w - tw) // 2
+        y = (img.height - th) // 2 - bbox[1]
+        pad_x, pad_y = 22, 12
+        draw.rounded_rectangle(
+            [max(8, x - pad_x), max(4, (img.height - th) // 2 - pad_y),
+             min(canvas_w - 8, x + tw + pad_x), min(img.height - 4, (img.height + th) // 2 + pad_y)],
+            radius=18,
+            fill=(16, 18, 24, 175),
+        )
+        draw.text(
+            (x, y), txt, font=use_font,
+            fill=(255, 232, 74, 255),
+            stroke_width=5, stroke_fill=(12, 14, 18, 255),
+        )
+        p = cap_dir / f"cap_{idx:03d}.png"
+        img.save(str(p))
+        overlays.append((p, cap.start_ms / 1000.0, cap.end_ms / 1000.0))
+    return overlays
+
 
 def render_edl(edl: EDL, out_mp4: Path, work_dir: Path | None = None) -> dict[str, Path]:
     """Render full audio+video music video MP4 plus diagnostic stems."""
@@ -302,7 +416,6 @@ def render_edl(edl: EDL, out_mp4: Path, work_dir: Path | None = None) -> dict[st
     mix_wav, lead_wav = render_audio_mix(edl, wdir)
     canvas_w, canvas_h = ASPECT_SIZES[edl.aspect_ratio]
 
-    # Render each track into its panel, then composite onto the master canvas
     panel_files: list[tuple[Path, int, int]] = []
     for idx, tr in enumerate(edl.tracks):
         pw_px = max(64, int(round(tr.panel.w * canvas_w)) // 2 * 2)
@@ -312,6 +425,7 @@ def render_edl(edl: EDL, out_mp4: Path, work_dir: Path | None = None) -> dict[st
         p_mp4 = _render_panel_video(edl, idx, wdir / f"panel_{idx}_{tr.id}.mp4", pw_px, ph_px)
         panel_files.append((p_mp4, px, py))
 
+    cap_overlays = _render_caption_pngs(edl, wdir, canvas_w, canvas_h)
     dur_s = edl.duration_ms / 1000.0
     cmd = [
         "ffmpeg", "-y",
@@ -319,19 +433,32 @@ def render_edl(edl: EDL, out_mp4: Path, work_dir: Path | None = None) -> dict[st
     ]
     for p_mp4, _, _ in panel_files:
         cmd.extend(["-i", str(p_mp4)])
+    for cap_png, _, _ in cap_overlays:
+        cmd.extend(["-i", str(cap_png)])
     cmd.extend(["-i", str(mix_wav)])
 
-    audio_input_idx = 1 + len(panel_files)
+    audio_input_idx = 1 + len(panel_files) + len(cap_overlays)
     fc_lines: list[str] = []
     prev = "[0:v]"
     for i, (_, px, py) in enumerate(panel_files):
         inp = f"[{i + 1}:v]"
-        out_label = f"[v{i}]" if i < len(panel_files) - 1 else "[vout]"
+        out_label = f"[v{i}]"
         fc_lines.append(f"{prev}{inp}overlay={px}:{py}:shortest=0{out_label}")
         prev = out_label
 
-    if not fc_lines:
-        fc_lines = ["[0:v]null[vout]"]
+    cap_y = int(canvas_h * 0.77)
+    for j, (_, cs, ce) in enumerate(cap_overlays):
+        inp_idx = 1 + len(panel_files) + j
+        out_label = f"[vc{j}]"
+        fc_lines.append(
+            f"{prev}[{inp_idx}:v]overlay=0:{cap_y}:enable='between(t,{cs:.3f},{ce:.3f})'{out_label}"
+        )
+        prev = out_label
+
+    if prev == "[0:v]":
+        fc_lines.append("[0:v]null[vout]")
+    else:
+        fc_lines.append(f"{prev}null[vout]")
 
     cmd.extend([
         "-filter_complex", ";".join(fc_lines),
