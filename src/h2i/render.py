@@ -43,15 +43,23 @@ def _presence_and_compress_voice(
         return y
     y = _highpass_voice(y, sr)
     if role == "bass":
-        sos_lp = butter(2, 650.0, btype="lowpass", fs=sr, output="sos")
+        # Warm low-pass + resonant chest-thump body (110-260Hz) like Pentatonix vocal bass
+        sos_lp = butter(2, 620.0, btype="lowpass", fs=sr, output="sos")
         y = sosfilt(sos_lp, y).astype(np.float32)
-        target_rms = min(target_rms, 0.13)
+        sos_thump = butter(2, [95.0, 260.0], btype="bandpass", fs=sr, output="sos")
+        y = (y + 0.55 * sosfilt(sos_thump, y)).astype(np.float32)
+        target_rms = min(target_rms, 0.16)
     elif role == "harmony":
+        # Velvety choir pad (tame harsh 2.8kHz+ sibilance so 2-part harmony glows behind lead)
         sos_lp = butter(2, 2600.0, btype="lowpass", fs=sr, output="sos")
         y = sosfilt(sos_lp, y).astype(np.float32)
-        target_rms = min(target_rms, 0.12)
+        target_rms = min(target_rms, 0.125)
     elif role == "percussion":
-        target_rms = min(target_rms, 0.13)
+        # Crisp beatbox transient shaping (tight exponential decay so human consonants snap like drums!)
+        t_s = np.arange(len(y), dtype=np.float32) / float(sr)
+        env_drum = np.exp(-t_s / 0.065).astype(np.float32)
+        y = (y * (0.28 + 0.72 * env_drum)).astype(np.float32)
+        target_rms = min(target_rms, 0.15)
     else:
         sos_pres = butter(2, [1800.0, 4200.0], btype="bandpass", fs=sr, output="sos")
         y = (y + 0.18 * sosfilt(sos_pres, y)).astype(np.float32)
@@ -476,6 +484,28 @@ def render_audio_mix(edl: EDL, out_dir: Path) -> tuple[Path, Path, Path]:
             if is_lead:
                 lead_mono[start_s:end_s] += clipped
 
+    # 2b) Studio A Cappella stereo vocal plate/hall reverb glue (unifies different rooms/mics into 1 band!)
+    if float(np.max(np.abs(voc_l))) > 1e-4 or float(np.max(np.abs(voc_r))) > 1e-4:
+        rev_len = int(SR * 0.55)
+        rng = np.random.default_rng(42)
+        t_rev = np.arange(rev_len, dtype=np.float32) / float(SR)
+        decay = np.exp(-t_rev / 0.16).astype(np.float32)
+        pre = int(SR * 0.016)
+        ir_l = rng.standard_normal(rev_len).astype(np.float32) * decay
+        ir_r = rng.standard_normal(rev_len).astype(np.float32) * decay
+        ir_l[:pre] = 0.0
+        ir_r[:pre] = 0.0
+        sos_rev_lp = butter(2, 3800.0, btype="lowpass", fs=SR, output="sos")
+        ir_l = sosfilt(sos_rev_lp, ir_l).astype(np.float32)
+        ir_r = sosfilt(sos_rev_lp, ir_r).astype(np.float32)
+        ir_l /= float(np.sqrt(np.sum(ir_l ** 2)) + 1e-9)
+        ir_r /= float(np.sqrt(np.sum(ir_r ** 2)) + 1e-9)
+        from scipy.signal import fftconvolve
+        wet_l = fftconvolve(voc_l, ir_l, mode="full")[:total_samples].astype(np.float32)
+        wet_r = fftconvolve(voc_r, ir_r, mode="full")[:total_samples].astype(np.float32)
+        # Gentle lush studio glue (15% wet) — glues choir & lead without muddying diction
+        voc_l = voc_l + 0.15 * wet_l
+        voc_r = voc_r + 0.15 * wet_r
     # 3) JFF Ted Chang mix rule: Dynamic 1kHz-4kHz vocal-priority mid-range carving (-4.5 dB) + smooth sidechain ducking
     win = int(SR * 0.08)
     voc_abs = np.maximum(np.abs(voc_l), np.abs(voc_r))
@@ -536,11 +566,11 @@ def _render_panel_video(edl: EDL, track_idx: int, out_mp4: Path, panel_w: int, p
                     f"[0:v]split=2[bg][fg];"
                     f"[bg]scale={panel_w}:{panel_h}:force_original_aspect_ratio=increase,crop={panel_w}:{panel_h},boxblur=18:2[bgb];"
                     f"[fg]scale={panel_w}:-2:force_original_aspect_ratio=decrease[fgs];"
-                    f"[bgb][fgs]overlay=(W-w)/2:(H-h)/2,eq=brightness=-0.18:saturation=0.5[v]"
+                    f"[bgb][fgs]overlay=(W-w)/2:(H-h)/2,eq=brightness=-0.28:saturation=0.35[v]"
                 )
                 cmd0 = ["ffmpeg", "-y", "-ss", f"{events[0].clip_start_ms / 1000.0:.3f}", "-i", first_src.path, "-filter_complex", fc0, "-map", "[v]", "-vframes", "1", "-q:v", "4", str(cand_jpg)]
             else:
-                cmd0 = ["ffmpeg", "-y", "-ss", f"{events[0].clip_start_ms / 1000.0:.3f}", "-i", first_src.path, "-vf", f"scale={panel_w}:{panel_h}:force_original_aspect_ratio=increase,crop={panel_w}:{panel_h},eq=brightness=-0.18:saturation=0.5", "-vframes", "1", "-q:v", "4", str(cand_jpg)]
+                cmd0 = ["ffmpeg", "-y", "-ss", f"{events[0].clip_start_ms / 1000.0:.3f}", "-i", first_src.path, "-vf", f"scale={panel_w}:{panel_h}:force_original_aspect_ratio=increase,crop={panel_w}:{panel_h},eq=brightness=-0.28:saturation=0.35", "-vframes", "1", "-q:v", "4", str(cand_jpg)]
             if subprocess.run(cmd0, check=False, capture_output=True).returncode == 0 and cand_jpg.exists():
                 idle_still = cand_jpg
 
