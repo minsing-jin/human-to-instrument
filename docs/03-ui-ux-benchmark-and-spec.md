@@ -17,10 +17,11 @@
 
 ---
 
-## 2. 우리의 웹 UI/UX 설계: "Gacha-First, Editor-Ready"
+## 2. 우리의 웹 UI/UX 설계: "Embed → Auto-Align → Tweak" (영상 임베드 + 음악 임베드 + Alignment 에디터)
 
-### 전체 화면 흐름 (Linear 4-Mode Shell — Koala × Tweenslop × MercMix 하이브리드)
+사용자 피드백 반영(2026-12-28): 복잡한 가챠/장식보다 **① 사람 영상 임베드(YouTube URL 또는 파일 1~N개) + ② 음악 임베드(YouTube URL 또는 MP3/WAV)**를 넣고, **③ 자동 박자·음정 Alignment 타임라인** 위에서 원곡 비트/멜로디에 맞춰 잘린 대사 블록을 직접 드래그·음정 보정·클립 교체하는 직관적 편집 UX로 집중한다.
 
+### 전체 화면 흐름 (Linear 4-Mode Shell — Video/Music Embed × Koala × MercMix 하이브리드)
 ```
 ┌─────────────────────────────────────────────────────────────────────────┐
 │  🎹 human-to-instrument   [1. 🎰 뽑기] [2. 🎛️ 패드] [3. 🎼 에디터] [4. 📤 내보내기]   [🪙 18 Coins +] │

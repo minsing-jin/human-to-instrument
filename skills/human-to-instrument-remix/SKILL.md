@@ -35,26 +35,24 @@ Always run the full **Analyze → Arrange → Render & Verify → Visual Critiqu
 - MCP: `analyze_video_sources(source_paths=[...], work_dir="./work", reference_music_path="<song>", enable_stt=True)`
 - *(Only if no music file is provided, run `h2i presets` or `list_presets()` to pick a built-in CC0 beat.)*
 
-### Step 2: Story & Comedy Curation (Mandatory — Never Blindly Auto-Pick!)
+### Step 2: Signature Catchphrase & Comedy Curation (Mandatory — Never Blindly Auto-Pick!)
 Read `clip_bank.json` transcripts BEFORE arranging:
-- **Verify authenticity**: Reject fake AI-voiced/TTS skits; keep 100% real human clips with expressive faces and clear speech.
-- **Curate a comedic arc**: Pick iconic punchlines, catchphrases, and funny reactions (Setup → Escalating Hook → Climax Twist).
-- **Never guess a famous song's melody or timing by hand**: Extract exact note timestamps & MIDI pitches from the reference song/guide track first, then lock syllable clips to those exact note slots.
-- **Preserve original voice & editing feel**: Prefer **full-screen punchy cuts** (`panel: 0,0,1,1`) with `fit_duration=True` and Praat TD-PSOLA pitch tuning.
+- **Verify authenticity**: Reject fake AI-voiced/TTS skits; keep 100% real human clips (`isolate_vocals=True` when source has BGM/crowd noise).
+- **Signature catchphrases & homophone hooks** (JFF `황정민 - Kitsch`, `호날두 SIUUU` standard): Preserve the person's iconic phrases, grit, and cadence intact; pick clips whose natural F0 is within ±0–4 semitones of the song's key so **Rubber Band R3 (`-3 --fine --formant`)** produces **ZERO metallic/robotic artifacts**.
+- **Never guess a famous song's melody or timing by hand**: Run `extract_reference_song_guide` (Demucs) to extract exact beats & vocal contour first, then snap every cut to the real backing beats.
 
-### Step 3: Render & STRICT Multi-Pass Verification (`render_and_verify_remix`)
-- CLI: `h2i auto --sources ... --music <song> --stt --out-dir ./work --max-passes 3`
-- MCP: `render_and_verify_remix(edl_path="./work/remix.h2i.json", out_mp4_path="./work/out.mp4", work_dir="./work/passes", max_passes=3)`
-- **Strict Real-Audio Quality Gates (all must pass)**:
-  - **True Backing-Beat Sync**: Vocal attacks vs. **actual `backing_stem.wav` beats/sub-beats** median ≤ 30 ms
-  - **True Pitch Stability**: Median error ≤ 30 cents AND ≥ 70% of voiced frames within ±40 cents on singing notes
-  - **True Harmonic Consonance**: Lead-vs-Backing chroma cosine similarity ≥ 0.45 (actually in key with the real backing track!)
-  - **Vocal-to-Backing SNR**: `+2.5` to `+10.0 dB` (both voice and song clearly audible)
-  - **Real Audio Listening Critic (Stage 2)**: Send final audio/MP4 to Gemini native audio model to verify human-ear beat sync, pitch, voice clarity, and comedy!
+### Step 3: Render & STRICT 5-Pass RSI Verification (`render_and_verify_remix`)
+- CLI: `h2i auto --sources ... --music <song> --stt --isolate-vocals --critic --max-passes 5 --out-dir ./work`
+- MCP: `render_and_verify_remix(edl_path="./work/remix.h2i.json", out_mp4_path="./work/out.mp4", work_dir="./work/passes", max_passes=5, enable_audio_critic=True)`
+- **5-Pass RSI Quality Gates (all must pass; best pass is always retained without regression)**:
+  1. **True Backing-Beat Sync**: Vocal onsets vs. actual `backing_stem.wav` beats/sub-beats median ≤ 35 ms
+  2. **True Absolute-Octave Pitch**: Median error ≤ 35 cents (NO `% 1200` octave hiding!) & frame stability ≥ 60%
+  3. **True Harmonic Consonance**: Lead-vs-Backing chroma cosine similarity ≥ 0.45
+  4. **Vocal-to-Backing SNR**: ≥ +2.5 dB (sweet spot `+5 to +8 dB`)
+  5. **Stage 2 Ruthless Native-Audio Critic (Gemini 4 Hydrogen)**: `beat_sync >= 7`, `pitch_match >= 7`, `voice_clarity >= 7`, AND **`naturalness >= 7` (zero metallic slop)** — automatically applies Gemini's `recommended_patches` across Passes 1→5!
 
 ### Step 4: Visual & Director Critique (Mandatory!)
-Read `diag_audio.png` and `diag_storyboard.png` with your image reader, then run surgical EDL patches (`patch_remix_edl` / `h2i patch`) until every gate and the listening critic pass.
-
+Read `diag_audio.png` and `diag_storyboard.png` with your image reader, verify faces/captions/framing, and apply any final `patch_remix_edl` polish.
 ## Detailed References
 - [EDL JSON Schema](references/edl-schema.md)
 - [Mode Recipes & Quality Tuning](references/mode-recipes.md)

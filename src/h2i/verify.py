@@ -153,9 +153,10 @@ def _extract_backing_subbeats_ms(bk_y: np.ndarray, expected_bpm: float) -> tuple
 def critique_audio_with_gemini(
     mix_wav: Path,
     song_context: str = "",
+    edl_summary: list[dict] | None = None,
     model: str = "google/gemini-4-hydrogen",
 ) -> AudioCriticResult | None:
-    """Stage 2 Ruthless Native-Audio Listening Critic via OpenRouter Gemini."""
+    """Stage 2 Ruthless Native-Audio Listening Critic + Structured Patch Generator via OpenRouter Gemini."""
     api_key = os.environ.get("OPENROUTER_API_KEY")
     if not api_key:
         return None
@@ -166,24 +167,31 @@ def critique_audio_with_gemini(
 
     mp3_path = mix_wav.with_suffix(".critic.mp3")
     subprocess.run(
-        ["ffmpeg", "-y", "-i", str(mix_wav), "-ac", "1", "-b:a", "96k", str(mp3_path)],
+        ["ffmpeg", "-y", "-i", str(mix_wav), "-ac", "1", "-b:a", "128k", str(mp3_path)],
         check=True, capture_output=True,
     )
     b64 = base64.b64encode(mp3_path.read_bytes()).decode("ascii")
 
+    events_ctx = json.dumps(edl_summary or [], ensure_ascii=False)
     rubric = (
-        "You are a ruthless professional music producer and viral YTPMV/remix audio critic (like JFF / Schmoyoho). "
+        "You are a ruthless professional music producer and viral remix audio critic (JFF / Schmoyoho caliber). "
         f"Context: {song_context or 'Human-to-instrument music video remix'}.\n"
-        "LISTEN CAREFULLY to the full audio track. Do NOT flatter or inflate scores! If the voice is off-beat, "
-        "off-key/clashing with the backing chords, muddy, robotic, or unintelligible, give it a LOW score (1-5).\n"
+        f"Current EDL events (for surgical patching): {events_ctx[:2400]}\n"
+        "LISTEN CAREFULLY to the full audio track. NEVER inflate scores. Penalize heavily if ANY metallic/robotic "
+        "artifacts exist, if words are unintelligible, if timing drifts off the beat, or if pitch clashes with chords.\n"
         "Return ONLY valid JSON with these exact keys:\n"
         "{\n"
-        '  "beat_sync_score": <int 1-10: do vocal cuts genuinely lock to the backing drums/rhythm?>,\n'
-        '  "pitch_match_score": <int 1-10: do vocal pitches genuinely sound IN KEY with the backing song melody/chords?>,\n'
-        '  "voice_clarity_score": <int 1-10: can you clearly hear the original human voice, words, and character?>,\n'
-        '  "musical_comedy_score": <int 1-10: does it actually sound like a catchy, funny, recognizable edited song?>,\n'
-        '  "verdict": "<1-2 concise sentences of honest critique>",\n'
-        '  "timestamped_issues": ["<e.g. 4.2s-6.0s: vocal drags behind the beat and clashes sharp>", ...]\n'
+        '  "beat_sync_score": <int 1-10>,\n'
+        '  "pitch_match_score": <int 1-10>,\n'
+        '  "voice_clarity_score": <int 1-10: can you clearly hear the original human voice, catchphrases, and words?>,\n'
+        '  "naturalness_score": <int 1-10: 1=metallic/robotic vocoder slop, 10=clean natural human voice>,\n'
+        '  "musical_comedy_score": <int 1-10: catchy, funny, feels like a real edited viral Short?>,\n'
+        '  "verdict": "<1-2 concise honest sentences>",\n'
+        '  "timestamped_issues": ["<e.g. 2.1s-3.5s: clip sounds flat or rushed>", ...],\n'
+        '  "recommended_patches": [\n'
+        '    {"op": "update_event", "event_id": "<id from EDL>", "fields": {"pitch_mode": "preserve_contour", "pitch_shift_st": 1.0, "gain_db": 1.0}},\n'
+        '    {"op": "set_backing", "gain_db": 1.5}\n'
+        "  ]\n"
         "}"
     )
 
@@ -193,7 +201,7 @@ def critique_audio_with_gemini(
             headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
             json={
                 "model": model,
-                "max_tokens": 2000,
+                "max_tokens": 2200,
                 "reasoning": {"effort": "low"},
                 "messages": [{
                     "role": "user",
@@ -214,21 +222,26 @@ def critique_audio_with_gemini(
         bs = int(parsed.get("beat_sync_score", 0))
         pm = int(parsed.get("pitch_match_score", 0))
         vc = int(parsed.get("voice_clarity_score", 0))
+        ns = int(parsed.get("naturalness_score", 0))
         mc = int(parsed.get("musical_comedy_score", 0))
-        passed = (bs >= 7 and pm >= 7 and vc >= 7)
+        passed = (bs >= 7 and pm >= 7 and vc >= 7 and ns >= 7)
+        rec_patches = parsed.get("recommended_patches", [])
+        if not isinstance(rec_patches, list):
+            rec_patches = []
         return AudioCriticResult(
             model=model,
             beat_sync_score=bs,
             pitch_match_score=pm,
             voice_clarity_score=vc,
+            naturalness_score=ns,
             musical_comedy_score=mc,
             passed=passed,
             verdict=str(parsed.get("verdict", "")),
             timestamped_issues=[str(x) for x in parsed.get("timestamped_issues", [])],
+            recommended_patches=[p for p in rec_patches if isinstance(p, dict)],
         )
     except Exception:
         return None
-
 
 def verify_render(
     edl: EDL,
@@ -464,90 +477,134 @@ def render_and_verify_loop(
     edl: EDL,
     out_mp4: Path,
     work_dir: Path,
-    max_passes: int = 3,
+    max_passes: int = 5,
     enable_audio_critic: bool = False,
     song_context: str = "",
 ) -> tuple[EDL, VerificationReport, dict[str, Path]]:
-    """Multi-pass render -> strict DSP verify -> auto-patch -> final Gemini audio critic."""
+    """5-Pass RSI Loop: render -> strict DSP verify -> Gemini audio listening critic -> apply DSP + critic patches."""
     cur_edl = edl
-    last_report: VerificationReport | None = None
-    last_artifacts: dict[str, Path] = {}
+    best_edl = edl
+    best_score = -10**9
+    best_report: VerificationReport | None = None
+    best_artifacts: dict[str, Path] = {}
 
     for p_idx in range(1, max_passes + 1):
         pass_dir = work_dir / f"pass_{p_idx}"
-        last_artifacts = render_edl(cur_edl, out_mp4, work_dir=pass_dir)
-        # Run DSP checks every pass; run Gemini listening critic on final pass (or once DSP passes)
-        last_report = verify_render(
+        artifacts = render_edl(cur_edl, out_mp4, work_dir=pass_dir)
+        # Build compact EDL summary so Gemini critic can return exact surgical event patches
+        ev_summary = [
+            {
+                "event_id": ev.id,
+                "t_ms": [ev.timeline_start_ms, ev.timeline_end_ms],
+                "text": ev.text,
+                "midi": ev.target_midi,
+                "pitch_mode": ev.pitch_mode,
+                "pitch_shift_st": ev.pitch_shift_st,
+                "gain_db": ev.gain_db,
+            }
+            for tr in cur_edl.tracks[:1]
+            for ev in tr.events
+        ]
+        # Run Stage 1 DSP; when enable_audio_critic=True, audition with Gemini every pass after DSP is clean (or from pass 2+)
+        report = verify_render(
             cur_edl,
-            last_artifacts["video"],
-            last_artifacts["mix_wav"],
-            last_artifacts["lead_wav"],
+            artifacts["video"],
+            artifacts["mix_wav"],
+            artifacts["lead_wav"],
             out_dir=pass_dir,
-            backing_wav=last_artifacts.get("backing_wav"),
+            backing_wav=artifacts.get("backing_wav"),
             enable_audio_critic=False,
             song_context=song_context,
         )
-        has_fixable_errors = any(
-            i.kind in ("beat_drift", "pitch_error", "clipping", "low_vocal_snr")
-            for i in last_report.issues
+        report.pass_number = p_idx
+
+        if enable_audio_critic:
+            critic = critique_audio_with_gemini(artifacts["mix_wav"], song_context=song_context, edl_summary=ev_summary)
+            if critic is not None:
+                report.audio_critic = critic
+                report.gemini_critique = critic.verdict
+                if not critic.passed:
+                    report.passed = False
+                    min_sc = min(critic.beat_sync_score, critic.pitch_match_score, critic.voice_clarity_score, critic.naturalness_score)
+                    report.issues.append(VerificationIssue(
+                        kind="audio_critic_fail", severity="error",
+                        measured=float(min_sc), target=7.0, delta=float(7 - min_sc),
+                        suggestion=f"Pass {p_idx} critic ({critic.beat_sync_score}/{critic.pitch_match_score}/{critic.voice_clarity_score}/{critic.naturalness_score}): {critic.verdict}",
+                    ))
+
+        # Track the highest-scoring pass so we never regress!
+        score = (
+            (report.audio_critic.beat_sync_score + report.audio_critic.pitch_match_score
+             + report.audio_critic.voice_clarity_score + report.audio_critic.naturalness_score
+             + report.audio_critic.musical_comedy_score)
+            if report.audio_critic
+            else (100 if report.passed else 0) - len(report.issues) * 5
         )
-        if (last_report.passed and not has_fixable_errors) or p_idx == max_passes:
-            if enable_audio_critic:
-                last_report = verify_render(
-                    cur_edl,
-                    last_artifacts["video"],
-                    last_artifacts["mix_wav"],
-                    last_artifacts["lead_wav"],
-                    out_dir=pass_dir,
-                    backing_wav=last_artifacts.get("backing_wav"),
-                    enable_audio_critic=True,
-                    song_context=song_context,
-                )
+        if score >= best_score:
+            best_score = score
+            best_edl = cur_edl.model_copy(deep=True)
+            best_report = report
+            best_artifacts = artifacts
+
+        has_fixable = any(
+            i.kind in ("beat_drift", "pitch_error", "clipping", "low_vocal_snr", "audio_critic_fail")
+            for i in report.issues
+        )
+        if (report.passed and not has_fixable) or p_idx == max_passes:
             break
 
         patches: list[dict] = []
         ev_lookup = {ev.id: ev for tr in cur_edl.tracks for ev in tr.events}
-        for issue in last_report.issues:
+        for issue in report.issues:
             if issue.kind == "beat_drift" and issue.event_id in ev_lookup:
                 ev = ev_lookup[issue.event_id]
-                shift = int(round(issue.delta))
-                new_start = min(ev.clip_end_ms - 45, ev.clip_start_ms + shift)
-                patches.append({
-                    "op": "update_event",
-                    "event_id": ev.id,
-                    "fields": {"clip_start_ms": max(0, new_start)},
-                })
+                new_start = min(ev.clip_end_ms - 45, ev.clip_start_ms + int(round(issue.delta)))
+                patches.append({"op": "update_event", "event_id": ev.id, "fields": {"clip_start_ms": max(0, new_start)}})
             elif issue.kind == "pitch_error" and issue.event_id in ev_lookup:
                 ev = ev_lookup[issue.event_id]
                 corr_st = round(-issue.delta / 100.0, 2)
-                patches.append({
-                    "op": "update_event",
-                    "event_id": ev.id,
-                    "fields": {
-                        "pitch_shift_st": round(ev.pitch_shift_st + corr_st, 2),
-                    },
-                })
+                patches.append({"op": "update_event", "event_id": ev.id, "fields": {"pitch_shift_st": round(ev.pitch_shift_st + corr_st, 2)}})
             elif issue.kind == "clipping":
-                patches.append({
-                    "op": "set_backing",
-                    "gain_db": round(cur_edl.backing_track.gain_db - 2.0, 1),
-                })
+                patches.append({"op": "set_backing", "gain_db": round(cur_edl.backing_track.gain_db - 2.0, 1)})
             elif issue.kind == "low_vocal_snr":
-                patches.append({
-                    "op": "set_backing",
-                    "gain_db": round(cur_edl.backing_track.gain_db - 3.0, 1),
-                })
+                patches.append({"op": "set_backing", "gain_db": round(cur_edl.backing_track.gain_db - 3.0, 1)})
+
+        # Merge Gemini listening critic's own structured surgical patches for RSI self-improvement!
+        if report.audio_critic and report.audio_critic.recommended_patches:
+            for cp in report.audio_critic.recommended_patches[:8]:
+                op = cp.get("op")
+                if op == "set_backing" and "gain_db" in cp:
+                    val = float(np.clip(float(cp["gain_db"]), -10.0, 6.0))
+                    patches.append({"op": "set_backing", "gain_db": val})
+                elif op == "update_event" and cp.get("event_id") in ev_lookup and isinstance(cp.get("fields"), dict):
+                    safe_fields = {}
+                    for k, v in cp["fields"].items():
+                        if k == "pitch_mode" and v in ("follow_guide", "flatten_and_shift", "preserve_contour", "none"):
+                            safe_fields[k] = v
+                        elif k == "pitch_shift_st":
+                            safe_fields[k] = float(np.clip(float(v), -8.0, 8.0))
+                        elif k == "gain_db":
+                            safe_fields[k] = float(np.clip(float(v), -6.0, 6.0))
+                        elif k in ("timeline_start_ms", "timeline_end_ms", "clip_start_ms", "clip_end_ms"):
+                            safe_fields[k] = max(0, int(v))
+                    if safe_fields:
+                        patches.append({"op": "update_event", "event_id": cp["event_id"], "fields": safe_fields})
+
+        # If naturalness < 7 and critic gave no mode patch, relax harsh flatten_and_shift -> preserve_contour
+        if report.audio_critic and report.audio_critic.naturalness_score < 7 and not any(
+            p.get("fields", {}).get("pitch_mode") for p in patches
+        ):
+            for tr in cur_edl.tracks[:1]:
+                for ev in tr.events:
+                    if ev.pitch_mode == "flatten_and_shift":
+                        patches.append({"op": "update_event", "event_id": ev.id, "fields": {"pitch_mode": "preserve_contour"}})
 
         if not patches:
-            if enable_audio_critic:
-                last_report = verify_render(
-                    cur_edl, last_artifacts["video"], last_artifacts["mix_wav"],
-                    last_artifacts["lead_wav"], out_dir=pass_dir,
-                    backing_wav=last_artifacts.get("backing_wav"),
-                    enable_audio_critic=True, song_context=song_context,
-                )
             break
         cur_edl = apply_edl_patches(cur_edl, patches)
 
-    assert last_report is not None
-    return cur_edl, last_report, last_artifacts
+    # Ensure out_mp4 holds the BEST pass (never a worse regression!)
+    assert best_report is not None
+    if best_artifacts.get("video") and best_edl is not cur_edl:
+        best_artifacts = render_edl(best_edl, out_mp4, work_dir=work_dir / "best_final")
+    return best_edl, best_report, best_artifacts

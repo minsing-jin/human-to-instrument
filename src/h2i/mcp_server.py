@@ -118,19 +118,28 @@ def patch_remix_edl(
 
 
 @mcp.tool()
+def extract_reference_song_guide(
+    song_path: str,
+    out_dir: str,
+    start_s: float = 0.0,
+    duration_s: float = 20.0,
+) -> str:
+    """Split any real song via Demucs into (guide_vocals.wav, guide_backing.wav) + exact BPM/beats/sung MIDI notes."""
+    from h2i.guide import extract_song_guide
+    g = extract_song_guide(Path(song_path), Path(out_dir), start_s=start_s, duration_s=duration_s)
+    return g.model_dump_json(indent=2)
+
+
+@mcp.tool()
 def render_and_verify_remix(
     edl_path: str,
     out_mp4_path: str,
     work_dir: str,
-    max_passes: int = 3,
+    max_passes: int = 5,
+    enable_audio_critic: bool = True,
+    song_context: str = "",
 ) -> str:
-    """Render EDL to MP4 and run multi-pass Stage 1 DSP verification (beat ms + pitch cents + LUFS + A/V sync).
-
-    Automatically patches drifting beats & off-key notes up to `max_passes` times and emits:
-      - diag_audio.png (waveform + beat error + target vs measured F0 curve)
-      - diag_storyboard.png (4x4 bar-timestamped visual contact sheet)
-    Inspect those PNGs with your vision tool to refine comedic timing and visual cuts!
-    """
+    """Render EDL to MP4 and run 5-pass RSI verification (strict DSP + Gemini native-audio listening critic & auto-patch)."""
     src = Path(edl_path).resolve()
     edl = EDL.model_validate_json(src.read_text(encoding="utf-8"))
     final_edl, report, artifacts = render_and_verify_loop(
@@ -138,6 +147,8 @@ def render_and_verify_remix(
         Path(out_mp4_path).resolve(),
         work_dir=Path(work_dir).resolve(),
         max_passes=max_passes,
+        enable_audio_critic=enable_audio_critic,
+        song_context=song_context,
     )
     save_edl(final_edl, src)
     return json.dumps({
@@ -156,16 +167,19 @@ def auto_human_to_instrument(
     reference_music_path: str | None = None,
     aspect_ratio: Literal["9:16", "1:1", "16:9"] = "9:16",
     loops: int = 1,
-    max_passes: int = 3,
+    max_passes: int = 5,
     enable_stt: bool = True,
+    isolate_vocals: bool = True,
+    enable_audio_critic: bool = True,
 ) -> str:
-    """One-shot end-to-end tool: analyze -> arrange -> multi-pass verified render -> diagnostic PNGs."""
+    """One-shot 5-pass RSI pipeline: Demucs clean analyze -> arrange -> 5-pass DSP+Gemini verified render."""
     odir = Path(out_dir).resolve()
     bank = analyze_sources(
         [Path(p) for p in source_paths],
         odir,
         music_path=Path(reference_music_path) if reference_music_path else None,
         enable_stt=enable_stt,
+        isolate_vocals=isolate_vocals,
     )
     edl = generate_edl(bank, mode=mode, preset_id=preset_id, aspect_ratio=aspect_ratio, loops=loops)
     final_edl, report, artifacts = render_and_verify_loop(
@@ -173,6 +187,7 @@ def auto_human_to_instrument(
         odir / "final_music_video.mp4",
         work_dir=odir / "passes",
         max_passes=max_passes,
+        enable_audio_critic=enable_audio_critic,
     )
     edl_path = save_edl(final_edl, odir / "final.h2i.json")
     return json.dumps({
@@ -181,7 +196,6 @@ def auto_human_to_instrument(
         "bank_path": str(odir / "clip_bank.json"),
         "verification": report.model_dump(),
     }, ensure_ascii=False, indent=2)
-
 
 def main() -> None:
     mcp.run()

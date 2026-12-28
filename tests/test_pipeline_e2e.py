@@ -124,6 +124,7 @@ def test_mcp_server_exposes_expected_tools() -> None:
     tool_names = set(mcp._tool_manager._tools.keys())
     assert {
         "list_presets",
+        "extract_reference_song_guide",
         "analyze_video_sources",
         "create_remix_edl",
         "patch_remix_edl",

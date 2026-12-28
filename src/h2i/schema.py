@@ -132,8 +132,8 @@ class VerificationIssue(BaseModel):
     track_id: str | None = None
     kind: Literal[
         "beat_drift", "backing_beat_mismatch", "pitch_error", "pitch_instability",
-        "key_mismatch", "clipping", "loudness", "av_drift", "black_frame",
-        "low_vocal_snr", "audio_critic_fail",
+        "key_mismatch", "metallic_artifact", "clipping", "loudness", "av_drift",
+        "black_frame", "low_vocal_snr", "high_vocal_snr", "audio_critic_fail",
     ]
     severity: Literal["error", "warning"]
     measured: float
@@ -147,14 +147,17 @@ class AudioCriticResult(BaseModel):
     beat_sync_score: int = 0
     pitch_match_score: int = 0
     voice_clarity_score: int = 0
+    naturalness_score: int = 0
     musical_comedy_score: int = 0
     passed: bool = False
     verdict: str = ""
     timestamped_issues: list[str] = Field(default_factory=list)
+    recommended_patches: list[dict] = Field(default_factory=list)
 
 
 class VerificationReport(BaseModel):
     passed: bool
+    pass_number: int = 1
     beat_median_err_ms: float
     beat_p90_err_ms: float
     backing_beat_median_err_ms: float = 0.0
@@ -163,6 +166,7 @@ class VerificationReport(BaseModel):
     pitch_in_tune_pct: float = 100.0
     harmonic_consonance: float = 1.0
     vocal_to_backing_snr_db: float = 0.0
+    metallic_artifact_ratio: float = 0.0
     lufs_approx: float
     true_peak_db: float
     av_drift_ms: float

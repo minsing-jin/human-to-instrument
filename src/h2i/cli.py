@@ -69,10 +69,11 @@ def main(argv: list[str] | None = None) -> int:
     p_au.add_argument("--preset", default=None)
     p_au.add_argument("--aspect", choices=["9:16", "1:1", "16:9"], default="9:16")
     p_au.add_argument("--loops", type=int, default=1)
-    p_au.add_argument("--max-passes", type=int, default=3)
+    p_au.add_argument("--max-passes", type=int, default=5)
     p_au.add_argument("--stt", action="store_true", help="Enable faster-whisper speech/caption extraction")
+    p_au.add_argument("--isolate-vocals", action="store_true", help="Run Demucs vocal isolation on noisy source videos")
+    p_au.add_argument("--critic", action="store_true", help="Enable Stage 2 Gemini native-audio listening critic & RSI patching")
     p_au.add_argument("--out-dir", required=True)
-
     args = parser.parse_args(argv)
 
     if args.cmd == "presets":
@@ -144,6 +145,7 @@ def main(argv: list[str] | None = None) -> int:
             out_dir,
             music_path=Path(args.music) if args.music else None,
             enable_stt=args.stt,
+            isolate_vocals=args.isolate_vocals,
         )
         edl = generate_edl(bank, mode=args.mode, preset_id=args.preset, aspect_ratio=args.aspect, loops=args.loops)
         final_edl, report, artifacts = render_and_verify_loop(
@@ -151,10 +153,10 @@ def main(argv: list[str] | None = None) -> int:
             out_dir / "final_music_video.mp4",
             work_dir=out_dir / "passes",
             max_passes=args.max_passes,
+            enable_audio_critic=args.critic,
         )
         edl_path = save_edl(final_edl, out_dir / "final.h2i.json")
         print(json.dumps({
-            "video_path": str(artifacts["video"]),
             "edl_path": str(edl_path),
             "bank_path": str(out_dir / "clip_bank.json"),
             "verification": report.model_dump(),
