@@ -80,20 +80,32 @@ def _synth_event_audio(src_audio: np.ndarray, ev: TimelineEvent) -> np.ndarray:
         y64 = raw.astype(np.float64)
         f0_raw, t = pw.dio(y64, SR, f0_floor=70.0, f0_ceil=750.0, frame_period=5.0)
         f0 = pw.stonemask(y64, f0_raw, t, SR)
+        # Fallback to pw.harvest (much stronger on noisy/shouting clips) if DIO found too few voiced frames
+        if float(np.mean(f0 > 0)) < 0.35:
+            f0_h, t_h = pw.harvest(y64, SR, f0_floor=70.0, f0_ceil=750.0, frame_period=5.0)
+            if float(np.mean(f0_h > 0)) > float(np.mean(f0 > 0)):
+                f0, t = f0_h, t_h
+
         sp = pw.cheaptrick(y64, f0, t, SR)
         ap = pw.d4c(y64, f0, t, SR)
         voiced_mask = f0 > 0
 
-        if np.any(voiced_mask):
+        # Compute per-frame energy aligned to WORLD 5ms frames
+        hop = int(SR * 0.005)
+        frame_rms = np.array([
+            float(np.sqrt(np.mean(y64[i * hop: min(len(y64), i * hop + hop * 2)] ** 2) + 1e-12))
+            for i in range(len(f0))
+        ])
+        energetic = frame_rms >= (float(np.max(frame_rms)) * 0.12)
+
+        if np.any(voiced_mask) or (ev.pitch_mode == "flatten_and_shift" and ev.target_midi is not None):
             target_hz = (
                 midi_to_hz(ev.target_midi)
                 if ev.target_midi is not None
                 else float(np.median(f0[voiced_mask])) * (2.0 ** (ev.pitch_shift_st / 12.0))
             )
-            # Apply fine pitch_shift_st offset if target_midi is set AND manual micro-tune was patched
             if ev.target_midi is not None and ev.source_f0_hz > 0:
                 base_expected = 12.0 * np.log2(target_hz / ev.source_f0_hz)
-                # Fold base_expected same way arrange.py does
                 while base_expected > 14.0:
                     base_expected -= 12.0
                 while base_expected < -14.0:
@@ -104,17 +116,17 @@ def _synth_event_audio(src_audio: np.ndarray, ev: TimelineEvent) -> np.ndarray:
 
             new_f0 = f0.copy()
             if ev.pitch_mode == "flatten_and_shift":
-                # Laser-accurate instrument pitch flattening on voiced frames
-                new_f0[voiced_mask] = target_hz
+                # Force ALL voiced + energetic frames cleanly onto target_hz & tighten noise aperiodicity
+                active = voiced_mask | energetic
+                new_f0[active] = target_hz
+                ap = np.clip(ap * 0.65, 0.0, 1.0)
             else:
-                # Preserve expressive speech intonation while shifting median pitch to target
                 med = float(np.median(f0[voiced_mask]))
                 ratio = target_hz / max(med, 1e-6)
                 new_f0[voiced_mask] = np.clip(f0[voiced_mask] * ratio, 65.0, 1200.0)
 
             synth = pw.synthesize(new_f0, sp, ap, SR, frame_period=5.0)
             processed = synth.astype(np.float32)
-
     # Normalize clip energy cleanly before applying event gain
     peak = float(np.max(np.abs(processed)) + 1e-9)
     if peak > 1e-4:
@@ -193,8 +205,9 @@ def render_audio_mix(edl: EDL, out_dir: Path) -> tuple[Path, Path]:
                 mix_r[s_dst: s_dst + n] += bk[s_src: s_src + n, 1] * bk_gain
 
     # 2) Synthesize and place every human instrument event
+    primary_lead_id = next((t.id for t in edl.tracks if t.role in ("melody", "phrase")), None)
     for tr in edl.tracks:
-        is_lead = tr.role in ("melody", "phrase")
+        is_lead = (tr.id == primary_lead_id)
         for ev in tr.events:
             src_y = src_cache.get(ev.source_id)
             if src_y is None:
@@ -212,7 +225,6 @@ def render_audio_mix(edl: EDL, out_dir: Path) -> tuple[Path, Path]:
             mix_r[start_s:end_s] += clipped * gr
             if is_lead:
                 lead_mono[start_s:end_s] += clipped
-
     # Trim exact duration + soft-knee master limiter (-0.8 dBTP)
     exact_n = int(round(edl.duration_ms * SR / 1000.0))
     stereo = np.stack([mix_l[:exact_n], mix_r[:exact_n]], axis=1)
@@ -240,6 +252,26 @@ def _render_panel_video(edl: EDL, track_idx: int, out_mp4: Path, panel_w: int, p
     events = sorted(tr.events, key=lambda e: e.timeline_start_ms)
     cursor_ms = 0
     seg_counter = 0
+    # Pre-extract a dimmed idle freeze-frame from this track's first video clip so multi-panel bands never show dead black holes
+    idle_still: Path | None = None
+    if events:
+        first_src = src_map.get(events[0].source_id)
+        if first_src and first_src.has_video:
+            cand_jpg = seg_dir / "idle_still.jpg"
+            src_ar0 = first_src.width / max(1, first_src.height)
+            panel_ar0 = panel_w / max(1, panel_h)
+            if (src_ar0 / max(0.01, panel_ar0)) > 1.45:
+                fc0 = (
+                    f"[0:v]split=2[bg][fg];"
+                    f"[bg]scale={panel_w}:{panel_h}:force_original_aspect_ratio=increase,crop={panel_w}:{panel_h},boxblur=18:2[bgb];"
+                    f"[fg]scale={panel_w}:-2:force_original_aspect_ratio=decrease[fgs];"
+                    f"[bgb][fgs]overlay=(W-w)/2:(H-h)/2,eq=brightness=-0.18:saturation=0.5[v]"
+                )
+                cmd0 = ["ffmpeg", "-y", "-ss", f"{events[0].clip_start_ms / 1000.0:.3f}", "-i", first_src.path, "-filter_complex", fc0, "-map", "[v]", "-vframes", "1", "-q:v", "4", str(cand_jpg)]
+            else:
+                cmd0 = ["ffmpeg", "-y", "-ss", f"{events[0].clip_start_ms / 1000.0:.3f}", "-i", first_src.path, "-vf", f"scale={panel_w}:{panel_h}:force_original_aspect_ratio=increase,crop={panel_w}:{panel_h},eq=brightness=-0.18:saturation=0.5", "-vframes", "1", "-q:v", "4", str(cand_jpg)]
+            if subprocess.run(cmd0, check=False, capture_output=True).returncode == 0 and cand_jpg.exists():
+                idle_still = cand_jpg
 
     def _add_black(dur_ms: int) -> None:
         nonlocal seg_counter
@@ -247,11 +279,18 @@ def _render_panel_video(edl: EDL, track_idx: int, out_mp4: Path, panel_w: int, p
             return
         seg_counter += 1
         p = seg_dir / f"seg_{seg_counter:04d}.mp4"
-        subprocess.run([
-            "ffmpeg", "-y", "-f", "lavfi",
-            "-i", f"color=c=0x10131c:s={panel_w}x{panel_h}:r=30:d={dur_ms / 1000.0:.3f}",
-            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-an", str(p),
-        ], check=True, capture_output=True)
+        if idle_still is not None:
+            subprocess.run([
+                "ffmpeg", "-y", "-loop", "1", "-i", str(idle_still),
+                "-t", f"{dur_ms / 1000.0:.3f}", "-r", "30",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-an", str(p),
+            ], check=True, capture_output=True)
+        else:
+            subprocess.run([
+                "ffmpeg", "-y", "-f", "lavfi",
+                "-i", f"color=c=0x10131c:s={panel_w}x{panel_h}:r=30:d={dur_ms / 1000.0:.3f}",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-an", str(p),
+            ], check=True, capture_output=True)
         concat_lines.append(f"file '{p.resolve()}'")
 
     for ev in events:

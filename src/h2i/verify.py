@@ -144,8 +144,8 @@ def verify_render(
     beat_errors: list[float] = []
     pitch_errors: list[float] = []
     measured_events: list[dict] = []
-
-    lead_tracks = [t for t in edl.tracks if t.role in ("melody", "phrase")]
+    primary_lead = next((t for t in edl.tracks if t.role in ("melody", "phrase")), None)
+    lead_tracks = [primary_lead] if primary_lead else []
     for tr in lead_tracks:
         for ev in tr.events:
             s0 = max(0, int(ev.timeline_start_ms * SR / 1000))
