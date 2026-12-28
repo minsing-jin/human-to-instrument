@@ -50,15 +50,39 @@ def _presence_and_compress_voice(y: np.ndarray, sr: int = SR, target_rms: float 
     return y.astype(np.float32)
 
 
+def _extract_guide_f0_curve(guide_audio: np.ndarray, start_ms: int, end_ms: int, sr: int = SR) -> tuple[np.ndarray, np.ndarray] | None:
+    """Extract smooth interpolated F0 contour (times_s, f0_hz) from original Demucs guide vocals."""
+    s0 = max(0, int(start_ms * sr / 1000))
+    s1 = min(len(guide_audio), int(end_ms * sr / 1000))
+    seg = guide_audio[s0:s1]
+    if len(seg) < int(sr * 0.06):
+        return None
+    y64 = seg.astype(np.float64)
+    f0_raw, t = pw.dio(y64, sr, f0_floor=75.0, f0_ceil=750.0, frame_period=5.0)
+    f0 = pw.stonemask(y64, f0_raw, t, sr)
+    voiced = f0 > 0
+    if np.sum(voiced) < 4:
+        return None
+    # Smoothly interpolate F0 across unvoiced consonants so melody stays continuous & musical
+    valid_idx = np.where(voiced)[0]
+    interp_f0 = np.interp(np.arange(len(f0)), valid_idx, f0[valid_idx])
+    # Light 35ms median filter to remove single-frame pitch tracking spikes
+    from scipy.ndimage import median_filter
+    smooth_f0 = median_filter(interp_f0, size=7)
+    return t.astype(np.float64), smooth_f0.astype(np.float64)
+
+
 def _pitch_tune_td_psola(
     raw: np.ndarray,
-    target_hz: float,
+    target_hz: float | None,
     pitch_mode: str,
+    duration_factor: float = 1.0,
+    guide_curve: tuple[np.ndarray, np.ndarray] | None = None,
     sr: int = SR,
 ) -> np.ndarray | None:
-    """Natural formant-preserving TD-PSOLA pitch tuning via Praat (parselmouth).
+    """Crisp formant-preserving TD-PSOLA pitch + guide-contour transfer via Praat (parselmouth).
 
-    Preserves the person's authentic voice timbre, grit, and articulation instead of sounding robotic.
+    Preserves 100% authentic human vocal grit and sharp consonants without phase-vocoder muddiness.
     """
     try:
         import parselmouth
@@ -68,32 +92,56 @@ def _pitch_tune_td_psola(
     try:
         snd = parselmouth.Sound(raw.astype(np.float64), sampling_frequency=float(sr))
         manip = call(snd, "To Manipulation", 0.005, 70.0, 650.0)
-        pt = call(manip, "Extract pitch tier")
-        n_pts = int(call(pt, "Get number of points"))
-        if n_pts < 2:
-            return None
-        vals = [float(call(pt, "Get value at index", i)) for i in range(1, n_pts + 1)]
-        times = [float(call(pt, "Get time from index", i)) for i in range(1, n_pts + 1)]
-        med = float(np.median(vals))
-        if med <= 40.0:
-            return None
-        # Keep pitch shift within human vocal comfort (-12..+12 st) via octave folding
-        t_hz = float(target_hz)
-        while t_hz / med > 2.05:
-            t_hz *= 0.5
-        while t_hz / med < 0.48:
-            t_hz *= 2.0
+        if pitch_mode != "none" and (target_hz is not None or guide_curve is not None):
+            pt = call(manip, "Extract pitch tier")
+            n_pts = int(call(pt, "Get number of points"))
+            if n_pts < 2:
+                return None
+            vals = [float(call(pt, "Get value at index", i)) for i in range(1, n_pts + 1)]
+            times = [float(call(pt, "Get time from index", i)) for i in range(1, n_pts + 1)]
+            med = float(np.median(vals))
+            if med <= 40.0:
+                return None
 
-        call(pt, "Remove points between", 0.0, snd.duration + 0.1)
-        for tm, f0 in zip(times, vals):
-            if pitch_mode == "flatten_and_shift":
-                # 92% lock to target note + 8% natural human micro-vibrato = dead-on pitch, real voice!
-                nf = t_hz * (0.92 + 0.08 * np.clip(f0 / med, 0.75, 1.35))
-            else:
-                # Preserve full expressive speech melody shifted cleanly into the song's key
-                nf = float(np.clip(f0 * (t_hz / med), 65.0, 900.0))
-            call(pt, "Add point", tm, float(nf))
-        call([manip, pt], "Replace pitch tier")
+            call(pt, "Remove points between", 0.0, snd.duration + 0.1)
+            if pitch_mode == "follow_guide" and guide_curve is not None:
+                gt, gf0 = guide_curve
+                g_med = float(np.median(gf0))
+                # Whole-phrase octave alignment (never per-note!) so speaker sings comfortably in key
+                oct_mult = 1.0
+                while (g_med * oct_mult) / med > 1.85:
+                    oct_mult *= 0.5
+                while (g_med * oct_mult) / med < 0.54:
+                    oct_mult *= 2.0
+                g_dur = max(1e-4, float(gt[-1]))
+                s_dur = max(1e-4, float(snd.duration))
+                for tm in times:
+                    g_pos = (tm / s_dur) * g_dur
+                    raw_g = float(np.interp(g_pos, gt, gf0))
+                    # Smoothly anchor 80% guide contour + 20% guide median so vocal stays warm & non-metallic
+                    nf = (0.80 * raw_g + 0.20 * g_med) * oct_mult
+                    nf = float(np.clip(nf, 65.0, 900.0))
+                    call(pt, "Add point", tm, nf)
+            elif target_hz is not None:
+                t_hz = float(target_hz)
+                while t_hz / med > 2.45:
+                    t_hz *= 0.5
+                while t_hz / med < 0.41:
+                    t_hz *= 2.0
+                for tm, f0 in zip(times, vals):
+                    if pitch_mode == "flatten_and_shift":
+                        nf = t_hz * (0.82 + 0.18 * np.clip(f0 / med, 0.78, 1.28))
+                    else:
+                        nf = float(np.clip(f0 * (t_hz / med), 65.0, 900.0))
+                    call(pt, "Add point", tm, float(nf))
+            call([manip, pt], "Replace pitch tier")
+
+        if abs(duration_factor - 1.0) > 0.03:
+            dt = call(manip, "Extract duration tier")
+            call(dt, "Remove points between", 0.0, snd.duration + 0.1)
+            call(dt, "Add point", snd.duration * 0.5, float(np.clip(duration_factor, 0.78, 1.25)))
+            call([manip, dt], "Replace duration tier")
+
         out_snd = call(manip, "Get resynthesis (overlap-add)")
         arr = out_snd.values[0].astype(np.float32)
         if len(arr) >= 64 and float(np.max(np.abs(arr))) > 1e-4:
@@ -136,7 +184,11 @@ def _loop_or_trim(y: np.ndarray, target_len: int, fade_samples: int = 220) -> np
     return out.astype(np.float32)
 
 
-def _synth_event_audio(src_audio: np.ndarray, ev: TimelineEvent) -> np.ndarray:
+def _synth_event_audio(
+    src_audio: np.ndarray,
+    ev: TimelineEvent,
+    guide_audio: np.ndarray | None = None,
+) -> np.ndarray:
     s0 = max(0, int(ev.clip_start_ms * SR / 1000))
     s1 = min(len(src_audio), max(s0 + int(SR * 0.04), int(ev.clip_end_ms * SR / 1000)))
     raw = src_audio[s0:s1].astype(np.float32)
@@ -148,8 +200,11 @@ def _synth_event_audio(src_audio: np.ndarray, ev: TimelineEvent) -> np.ndarray:
         raw = raw[::-1].copy()
 
     processed = raw
-    if ev.pitch_mode != "none" and (ev.target_midi is not None or abs(ev.pitch_shift_st) > 0.05):
-        # Determine target frequency
+    guide_curve = None
+    if ev.pitch_mode == "follow_guide" and guide_audio is not None:
+        guide_curve = _extract_guide_f0_curve(guide_audio, ev.timeline_start_ms, ev.timeline_end_ms, SR)
+
+    if ev.pitch_mode != "none" and (guide_curve is not None or ev.target_midi is not None or abs(ev.pitch_shift_st) > 0.05):
         target_hz: float | None = None
         if ev.target_midi is not None:
             target_hz = midi_to_hz(ev.target_midi)
@@ -163,14 +218,18 @@ def _synth_event_audio(src_audio: np.ndarray, ev: TimelineEvent) -> np.ndarray:
                 if abs(fine_st) <= 2.0:
                     target_hz *= 2.0 ** (fine_st / 12.0)
 
-        # Primary: Praat TD-PSOLA (100% authentic human vocal tone & crisp consonants!)
-        psola_out = None
-        if target_hz is not None:
-            psola_out = _pitch_tune_td_psola(raw, target_hz, ev.pitch_mode, SR)
+        dur_factor = 1.0
+        if ev.fit_duration and len(raw) > 0:
+            raw_to_tgt = target_len / len(raw)
+            if 0.80 <= raw_to_tgt <= 1.22:
+                dur_factor = float(raw_to_tgt)
 
+        psola_out = _pitch_tune_td_psola(
+            raw, target_hz, ev.pitch_mode, duration_factor=dur_factor, guide_curve=guide_curve, sr=SR
+        )
         if psola_out is not None:
             processed = psola_out
-        else:
+        elif target_hz is not None or abs(ev.pitch_shift_st) > 0.05:
             # Fallback: pyworld vocoder (handles extremely noisy/unvoiced shouts)
             y64 = raw.astype(np.float64)
             f0_raw, t = pw.dio(y64, SR, f0_floor=70.0, f0_ceil=750.0, frame_period=5.0)
@@ -193,7 +252,7 @@ def _synth_event_audio(src_audio: np.ndarray, ev: TimelineEvent) -> np.ndarray:
                 new_f0 = f0.copy()
                 if ev.pitch_mode == "flatten_and_shift":
                     new_f0[voiced_mask | energetic] = use_hz
-                    ap = np.clip(ap * 0.65, 0.0, 1.0)
+                    ap = np.clip(ap * 0.72, 0.0, 1.0)
                 else:
                     med = float(np.median(f0[voiced_mask]))
                     new_f0[voiced_mask] = np.clip(f0[voiced_mask] * (use_hz / max(med, 1e-6)), 65.0, 1200.0)
@@ -203,12 +262,7 @@ def _synth_event_audio(src_audio: np.ndarray, ev: TimelineEvent) -> np.ndarray:
     processed = _presence_and_compress_voice(processed, SR, target_rms=0.24)
 
     if ev.fit_duration:
-        # Natural speech/singing phrase fitting: NEVER awkwardly loop full sentences!
-        ratio = len(processed) / max(1, target_len)
-        if 1.04 < ratio <= 1.55:
-            processed = librosa.effects.time_stretch(processed, rate=float(ratio)).astype(np.float32)
-        elif 0.72 <= ratio < 0.94:
-            processed = librosa.effects.time_stretch(processed, rate=float(ratio)).astype(np.float32)
+        # Clean trim/pad with tight 5ms/12ms fades — ZERO muddy librosa.time_stretch!
         if len(processed) >= target_len:
             out = processed[:target_len].copy()
         else:
@@ -277,6 +331,15 @@ def render_audio_mix(edl: EDL, out_dir: Path) -> tuple[Path, Path, Path]:
                 bk_l[s_dst: s_dst + n] = bk[s_src: s_src + n, 0] * bk_gain
                 bk_r[s_dst: s_dst + n] = bk[s_src: s_src + n, 1] * bk_gain
 
+    # Optional original Demucs guide vocals for continuous melody pitch transfer (follow_guide)
+    guide_audio: np.ndarray | None = None
+    if edl.backing_track.guide_vocals_path and Path(edl.backing_track.guide_vocals_path).exists():
+        gy, gsr = sf.read(edl.backing_track.guide_vocals_path, dtype="float32", always_2d=False)
+        if gy.ndim > 1:
+            gy = np.mean(gy, axis=1)
+        if gsr == SR:
+            guide_audio = gy
+
     # 2) Synthesize and place every human instrument event
     primary_lead_id = next((t.id for t in edl.tracks if t.role in ("melody", "phrase")), None)
     for tr in edl.tracks:
@@ -285,7 +348,7 @@ def render_audio_mix(edl: EDL, out_dir: Path) -> tuple[Path, Path, Path]:
             src_y = src_cache.get(ev.source_id)
             if src_y is None:
                 continue
-            seg = _synth_event_audio(src_y, ev)
+            seg = _synth_event_audio(src_y, ev, guide_audio=guide_audio)
             start_s = max(0, int(round(ev.timeline_start_ms * SR / 1000.0)))
             end_s = min(total_samples, start_s + len(seg))
             if end_s <= start_s:

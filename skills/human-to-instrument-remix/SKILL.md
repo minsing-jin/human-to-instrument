@@ -35,36 +35,27 @@ Always run the full **Analyze → Arrange → Render & Verify → Visual Critiqu
 - MCP: `analyze_video_sources(source_paths=[...], work_dir="./work", reference_music_path="<song>", enable_stt=True)`
 - *(Only if no music file is provided, run `h2i presets` or `list_presets()` to pick a built-in CC0 beat.)*
 
-### Step 2: Analyze Input Videos (+ Optional Reference Music)
-- CLI: `h2i analyze --sources <vid1.mp4> [vid2.mp4 ...] [--music song.mp3] --out-dir ./work`
-- MCP: `analyze_video_sources(source_paths=[...], work_dir="./work", reference_music_path=...)`
-- Inspect `clip_bank.json`: verify you have clean `vowel` clips (`f0_confidence >= 0.4`) for melody and crisp `percussion` clips (`duration_ms <= 200`) for drums.
+### Step 2: Story & Comedy Curation (Mandatory — Never Blindly Auto-Pick!)
+Read `clip_bank.json` transcripts BEFORE arranging:
+- **Verify authenticity**: Reject fake AI-voiced/TTS skits; keep 100% real human clips with expressive faces and clear speech.
+- **Curate a comedic arc**: Pick iconic punchlines, catchphrases, and funny reactions (Setup → Escalating Hook → Climax Twist).
+- **Never guess a famous song's melody or timing by hand**: Extract exact note timestamps & MIDI pitches from the reference song/guide track first, then lock syllable clips to those exact note slots.
+- **Preserve original voice & editing feel**: Prefer **full-screen punchy cuts** (`panel: 0,0,1,1`) with `fit_duration=True` and Praat TD-PSOLA pitch tuning.
 
-### Step 3: Generate Initial Editable EDL
-- CLI: `h2i arrange --bank ./work/clip_bank.json --mode <mode> [--preset <id>] --aspect 9:16 --out ./work/remix.h2i.json`
-- MCP: `create_remix_edl(...)`
-
-### Step 4: Render & Multi-Pass DSP Verification
-- CLI: `h2i auto --sources ... --out-dir ./work --max-passes 3` (or `h2i render` + `h2i verify`)
+### Step 3: Render & STRICT Multi-Pass Verification (`render_and_verify_remix`)
+- CLI: `h2i auto --sources ... --music <song> --stt --out-dir ./work --max-passes 3`
 - MCP: `render_and_verify_remix(edl_path="./work/remix.h2i.json", out_mp4_path="./work/out.mp4", work_dir="./work/passes", max_passes=3)`
-- **Hard Quality Gates**:
-  - Beat alignment median error **≤ 35 ms**
-  - Pitch accuracy median error **≤ 40 cents**
-  - True peak **≤ -0.2 dBFS** (zero clipping)
-  - A/V duration drift **≤ 60 ms**
+- **Strict Real-Audio Quality Gates (all must pass)**:
+  - **True Backing-Beat Sync**: Vocal attacks vs. **actual `backing_stem.wav` beats/sub-beats** median ≤ 30 ms
+  - **True Pitch Stability**: Median error ≤ 30 cents AND ≥ 70% of voiced frames within ±40 cents on singing notes
+  - **True Harmonic Consonance**: Lead-vs-Backing chroma cosine similarity ≥ 0.45 (actually in key with the real backing track!)
+  - **Vocal-to-Backing SNR**: `+2.5` to `+10.0 dB` (both voice and song clearly audible)
+  - **Real Audio Listening Critic (Stage 2)**: Send final audio/MP4 to Gemini native audio model to verify human-ear beat sync, pitch, voice clarity, and comedy!
 
-### Step 5: Visual & Director Critique (Mandatory!)
-Read the two generated PNG diagnostic sheets using your image/file reader:
-1. **`diag_audio.png`**: Check green dashed target beats vs. yellow/red measured onsets, and green target MIDI bars vs. cyan/red measured F0 pitch lines.
-2. **`diag_storyboard.png`**: Check the 4×4 bar-timestamped contact sheet for dead/black frames, repetitive poses, missing L/R flip variety, or awkward crops.
-- *(If running in Gemini or with `GEMINI_API_KEY`, also inspect the rendered `.mp4` natively for comedic timing and vocal intelligibility.)*
-
-### Step 6: Surgical Patch & Re-Render
-If any event looks visually stale or drifts rhythmically/melodically, apply surgical patches instead of starting over:
-- CLI: `h2i patch --edl ./work/remix.h2i.json --patches-json '[{"op":"update_event","event_id":"lead_003","fields":{"pitch_shift_st":2.0,"flip_h":true}}]' --out ./work/remix.h2i.json`
-- MCP: `patch_remix_edl(...)`
-Then run `render_and_verify_remix` again and report final verification metrics (`beat_median_err_ms`, `pitch_median_err_cents`, output MP4 path, and `.h2i.json` path).
+### Step 4: Visual & Director Critique (Mandatory!)
+Read `diag_audio.png` and `diag_storyboard.png` with your image reader, then run surgical EDL patches (`patch_remix_edl` / `h2i patch`) until every gate and the listening critic pass.
 
 ## Detailed References
 - [EDL JSON Schema](references/edl-schema.md)
 - [Mode Recipes & Quality Tuning](references/mode-recipes.md)
+- [RSI Lessons Learned](references/rsi-lessons.md)

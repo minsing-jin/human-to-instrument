@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 RemixMode = Literal["rap_beat", "dialogue_musical", "melodic_instrument", "flow_mashup"]
 ClipRole = Literal["phrase", "vowel", "percussion"]
 TrackRole = Literal["melody", "phrase", "bass", "percussion"]
-PitchMode = Literal["flatten_and_shift", "preserve_contour", "none"]
+PitchMode = Literal["follow_guide", "flatten_and_shift", "preserve_contour", "none"]
 AspectRatio = Literal["9:16", "1:1", "16:9"]
 
 
@@ -102,6 +102,7 @@ class BackingTrack(BaseModel):
     type: Literal["preset", "user", "none"] = "preset"
     preset_id: str | None = "funk_130"
     path: str | None = None
+    guide_vocals_path: str | None = None
     gain_db: float = -4.0
     beat_offset_ms: int = 0
 
@@ -129,7 +130,11 @@ class EDL(BaseModel):
 class VerificationIssue(BaseModel):
     event_id: str | None = None
     track_id: str | None = None
-    kind: Literal["beat_drift", "pitch_error", "clipping", "loudness", "av_drift", "black_frame", "low_vocal_snr"]
+    kind: Literal[
+        "beat_drift", "backing_beat_mismatch", "pitch_error", "pitch_instability",
+        "key_mismatch", "clipping", "loudness", "av_drift", "black_frame",
+        "low_vocal_snr", "audio_critic_fail",
+    ]
     severity: Literal["error", "warning"]
     measured: float
     target: float
@@ -137,12 +142,26 @@ class VerificationIssue(BaseModel):
     suggestion: str
 
 
+class AudioCriticResult(BaseModel):
+    model: str
+    beat_sync_score: int = 0
+    pitch_match_score: int = 0
+    voice_clarity_score: int = 0
+    musical_comedy_score: int = 0
+    passed: bool = False
+    verdict: str = ""
+    timestamped_issues: list[str] = Field(default_factory=list)
+
+
 class VerificationReport(BaseModel):
     passed: bool
     beat_median_err_ms: float
     beat_p90_err_ms: float
+    backing_beat_median_err_ms: float = 0.0
     pitch_median_err_cents: float
     pitch_p90_err_cents: float
+    pitch_in_tune_pct: float = 100.0
+    harmonic_consonance: float = 1.0
     vocal_to_backing_snr_db: float = 0.0
     lufs_approx: float
     true_peak_db: float
@@ -150,4 +169,5 @@ class VerificationReport(BaseModel):
     issues: list[VerificationIssue] = Field(default_factory=list)
     diag_audio_path: str | None = None
     diag_storyboard_path: str | None = None
+    audio_critic: AudioCriticResult | None = None
     gemini_critique: str | None = None

@@ -218,8 +218,8 @@ def analyze_sources(
     music_path: Path | None = None,
     enable_stt: bool = False,
     extract_thumbs: bool = True,
+    isolate_vocals: bool = False,
 ) -> ClipBank:
-    """Ingest 1..N human video/audio files into a cached, pitch-indexed ClipBank."""
     work_dir.mkdir(parents=True, exist_ok=True)
     bank_sources: list[SourceMedia] = []
     bank_clips: list[ClipCandidate] = []
@@ -245,8 +245,14 @@ def analyze_sources(
                 fps = round(float(num) / float(den), 3)
 
         wav_path = extract_audio_wav(src, work_dir / "audio" / f"{src_id}.wav")
+        if isolate_vocals:
+            try:
+                from h2i.guide import separate_song_stems
+                clean_v, _ = separate_song_stems(wav_path, work_dir / "clean_vocals" / src_id)
+                wav_path = extract_audio_wav(clean_v, work_dir / "audio" / f"{src_id}_clean.wav")
+            except Exception:
+                pass
         y, sr = librosa.load(str(wav_path), sr=SR, mono=True)
-
         bank_sources.append(SourceMedia(
             id=src_id,
             path=str(src),
