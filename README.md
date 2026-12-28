@@ -1,13 +1,11 @@
-# human-to-instrument
+# human-to-instrument · Human Video A Cappella
 
-> **Turn any person in a video into a musical instrument — through pure editing, never AI video/music generation.**
+> **사람 비디오 기반 아카펠라 & 악기화 편집 엔진 — Turn any person in a video into a playable A Cappella ensemble & music video through pure editing (zero AI video/music generation).**
 
-친구 영상, 밈 영상, 기존 레퍼런스 영상 속 사람의 표정·장면·대사·음절을 **순수 컷편집·박자 정렬·음정 튜닝**으로 조합해 뮤직비디오로 만드는 프로젝트입니다.
+친구 영상, 밈 영상, 레퍼런스 영상 속 사람의 표정·장면·유행어(`SIUUU`, `줴줴이야`, `L을 가져가`, `얼음!`)를 **순수 컷편집·박자 정렬·무금속성 음정 튜닝(Rubber Band R3)**으로 조합해 **사람 기반 비디오 아카펠라(4레이어 합창/베이스/비트박스)** 또는 **원곡 맞춤 뮤직비디오**로 만드는 오픈소스 도구입니다.
 
-1. **Cross-LLM Open-Source Agent Skill (`agentskills.io`)** — Claude Code(Opus/Sonnet), Gemini Neon/CLI, OpenAI Codex/GPT 모두에서 동작하는 `SKILL.md` + Python DSP/FFmpeg 엔진 + 다중 박자·음정·연출 검증 루프.
-2. **Gacha Web App + Interactive Timeline Editor** — 뽑기기계처럼 초저단가(글로벌 기준 순마진 ~15%)로 재미있게 원샷 생성하고, 브라우저에서 즉시 음정·박자·클립을 수정할 수 있는 웹 서비스.
-
-## 3 Core Remix Modes
+1. **Cross-LLM Open-Source Agent Skill (`agentskills.io`) + MCP (`h2i-mcp`) + CLI (`h2i`)** — `omp`, Claude Code(Opus/Sonnet), Gemini Neon/CLI, OpenAI Codex/GPT 모두에서 `h2i instrument --style acappella` 한 줄로 실행 + **5-Pass RSI 자동 검증(DSP + Gemini 실청취 자동 패치)**.
+2. **Web Alignment Studio** — 영상 임베드 + 음악 임베드 → 자동 박자·음정 Alignment 타임라인에서 바로 클릭 수정.
 
 | Mode | Reference Benchmark | Core Technique |
 |---|---|---|

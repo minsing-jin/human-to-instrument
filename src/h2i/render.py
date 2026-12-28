@@ -461,14 +461,23 @@ def render_audio_mix(edl: EDL, out_dir: Path) -> tuple[Path, Path, Path]:
             if is_lead:
                 lead_mono[start_s:end_s] += clipped
 
-    # 3) Smooth sidechain ducking (-4.5 dB on backing track whenever human voice is active!)
+    # 3) JFF Ted Chang mix rule: Dynamic 1kHz-4kHz vocal-priority mid-range carving (-4.5 dB) + smooth sidechain ducking
     win = int(SR * 0.08)
     voc_abs = np.maximum(np.abs(voc_l), np.abs(voc_r))
     kernel = np.ones(win, dtype=np.float32) / win
     env = np.convolve(voc_abs, kernel, mode="same")
-    duck = np.clip(1.0 - 0.42 * np.clip(env / 0.06, 0.0, 1.0), 0.56, 1.0)
-    bk_duck_l = bk_l * duck
-    bk_duck_r = bk_r * duck
+    active_amt = np.clip(env / 0.055, 0.0, 1.0)
+    duck = np.clip(1.0 - 0.34 * active_amt, 0.64, 1.0)
+    # Carve 1kHz-4kHz out of backing track while human voice is speaking so words sit upfront without harsh gain
+    if float(np.max(np.abs(bk_l))) > 1e-5:
+        sos_mid = butter(2, [1000.0, 4000.0], btype="bandpass", fs=SR, output="sos")
+        mid_l = sosfilt(sos_mid, bk_l).astype(np.float32)
+        mid_r = sosfilt(sos_mid, bk_r).astype(np.float32)
+        bk_duck_l = (bk_l - 0.45 * active_amt * mid_l) * duck
+        bk_duck_r = (bk_r - 0.45 * active_amt * mid_r) * duck
+    else:
+        bk_duck_l = bk_l * duck
+        bk_duck_r = bk_r * duck
 
     exact_n = int(round(edl.duration_ms * SR / 1000.0))
     mix_l = bk_duck_l[:exact_n] + voc_l[:exact_n]

@@ -118,6 +118,28 @@ def test_dialogue_flow_and_rap_beat_modes_render_cleanly(tmp_path: Path) -> None
         assert report.true_peak_db <= -0.2
 
 
+def test_generalized_human_instrument_compiler_and_acappella(tmp_path: Path) -> None:
+    from h2i.instrument import (
+        analyze_song_key_and_grid, compile_human_instrument,
+        compose_instrument_edl, compose_video_acappella_edl,
+    )
+    from h2i.presets import render_preset_backing
+    src_mp4 = _make_synthetic_human_video(tmp_path / "friend.mp4")
+    song_wav = render_preset_backing("funk_130", tmp_path / "song.wav", loops=2)
+    bank = analyze_sources([src_mp4], tmp_path / "inst_bank", extract_thumbs=False)
+    profile = compile_human_instrument(bank, priority_keywords=["vowel"])
+    assert len(profile.signatures) >= 1
+    assert len(profile.melodic_notes) >= 1
+    song = analyze_song_key_and_grid(song_wav)
+    assert len(song.scale_pitch_classes) == 7
+    edl = compose_instrument_edl(profile, song, max_duration_ms=8000)
+    assert len(edl.tracks[0].events) >= 3
+    # Verify Pure Human Video A Cappella (zero external backing track, 4 vocal layers)
+    aca = compose_video_acappella_edl(profile, bpm=112.0, bars=4, aspect_ratio="9:16")
+    assert aca.backing_track.type == "none"
+    assert len(aca.tracks) == 4
+    assert all(len(t.events) >= 1 for t in aca.tracks)
+
 def test_mcp_server_exposes_expected_tools() -> None:
     presets = json.loads(list_presets())
     assert len(presets) == 5
@@ -130,4 +152,5 @@ def test_mcp_server_exposes_expected_tools() -> None:
         "patch_remix_edl",
         "render_and_verify_remix",
         "auto_human_to_instrument",
+        "build_human_instrument_remix",
     }.issubset(tool_names)

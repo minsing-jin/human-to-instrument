@@ -25,16 +25,24 @@ Choose the mode matching the user's reference style:
 3. **`melodic_instrument` (Mode B — YTPMV / 음MAD / 함정카드 style)**: Extract sustained vowels for melody & bass and short plosives/hits for kick/snare, flatten F0 accurately onto target MIDI/music notes (`flatten_and_shift`), and render a multi-panel grid with alternating horizontal flips and zoom punches.
 4. **`flow_mashup` (Mode C — 4-Bar Funk / Sentence-Mix style)**: Lock phrases to a 4-bar groove: Bar 1 dry setup → Bar 2 1/8-note syllable stutter → Bar 3 `+4 st` comic lift → Bar 4 syncopated vowel-chop slam.
 
-## Required Multi-Pass Workflow
+## Generalized Human-to-Instrument & Video A Cappella Pipeline (Recommended Default)
 
-Always run the full **Analyze → Arrange → Render & Verify → Visual Critique → Patch** loop. Never stop after a single unverified render.
+Any 1..N human videos can be compiled automatically into a key-aware `HumanInstrumentProfile` (Complete Untruncated Signature Catchphrases + Melodic Vowels + Human Beatbox Percussion):
+
+- **Pure Human Video A Cappella (ZERO external backing track — 100% Content-ID-Free!)**:
+  `h2i instrument --sources <vid1.mp4> [vid2.mp4 ...] --style acappella --bpm 112 --keywords <catchphrase1> --critic --max-passes 5 --out-dir ./work`
+- **Song-Matched Remix (any user song + JFF Ted Chang 1k-4kHz vocal mid-carving + ~25% rest breathing room)**:
+  `h2i instrument --sources <vid1.mp4> [vid2.mp4 ...] --music <song.wav|mp3> --keywords <catchphrase1> --critic --max-passes 5 --out-dir ./work`
+- **MCP Tool**:
+  `build_human_instrument_remix(source_paths=[...], style="acappella"|"ensemble_hook", music_path=..., priority_keywords=[...], out_dir="./work", max_passes=5, enable_audio_critic=True)`
+## Step-by-Step Multi-Pass Workflow (Manual / Custom Control)
+
+Always run the full **Analyze → Curate → Render & 5-Pass Verify → Visual Critique → Patch** loop.
 
 ### Step 1: Analyze Input Videos + User's Music (`--music`)
-- CLI: `h2i auto --sources <vid1.mp4> <vid2.mp4> <vid3.mp4> --music <beat.wav|song.mp3> --mode rap_beat --stt --out-dir ./work`
-- Or step-by-step: `h2i analyze --sources ... --music <song> --stt --out-dir ./work`
+- CLI: `h2i analyze --sources <vid1.mp4> [vid2.mp4 ...] --music <song> --stt --out-dir ./work`
 - MCP: `analyze_video_sources(source_paths=[...], work_dir="./work", reference_music_path="<song>", enable_stt=True)`
 - *(Only if no music file is provided, run `h2i presets` or `list_presets()` to pick a built-in CC0 beat.)*
-
 ### Step 2: Signature Catchphrase & Comedy Curation (Mandatory — Never Blindly Auto-Pick!)
 Read `clip_bank.json` transcripts BEFORE arranging:
 - **Verify authenticity**: Reject fake AI-voiced/TTS skits; keep 100% real human clips (`isolate_vocals=True` when source has BGM/crowd noise).

@@ -74,6 +74,20 @@ def main(argv: list[str] | None = None) -> int:
     p_au.add_argument("--isolate-vocals", action="store_true", help="Run Demucs vocal isolation on noisy source videos")
     p_au.add_argument("--critic", action="store_true", help="Enable Stage 2 Gemini native-audio listening critic & RSI patching")
     p_au.add_argument("--out-dir", required=True)
+
+    # instrument (generalized Human-to-Instrument profile + key-matched 5-pass RSI pipeline)
+    p_in = sub.add_parser("instrument", help="Compile 1..N human videos into a key-matched instrument or Pure Video A Cappella + 5-pass RSI")
+    p_in.add_argument("--sources", nargs="+", required=True, help="Input human video files")
+    p_in.add_argument("--music", default=None, help="Target song/instrumental audio path (omit for Pure Video A Cappella)")
+    p_in.add_argument("--style", choices=["ensemble_hook", "acappella"], default="ensemble_hook")
+    p_in.add_argument("--bpm", type=float, default=112.0, help="BPM when running pure acappella mode")
+    p_in.add_argument("--keywords", nargs="*", default=[], help="Signature catchphrase keywords to prioritize")
+    p_in.add_argument("--aspect", choices=["9:16", "1:1", "16:9"], default="9:16")
+    p_in.add_argument("--duration-ms", type=int, default=18000)
+    p_in.add_argument("--max-passes", type=int, default=5)
+    p_in.add_argument("--no-isolate", action="store_true", help="Skip Demucs source vocal isolation")
+    p_in.add_argument("--critic", action="store_true", help="Enable Stage 2 Gemini native-audio listening critic")
+    p_in.add_argument("--out-dir", required=True)
     args = parser.parse_args(argv)
 
     if args.cmd == "presets":
@@ -163,6 +177,47 @@ def main(argv: list[str] | None = None) -> int:
         }, ensure_ascii=False, indent=2))
         return 0
 
+    if args.cmd == "instrument":
+        from h2i.instrument import build_human_instrument_pipeline
+        out_dir = Path(args.out_dir).resolve()
+        profile, song, edl = build_human_instrument_pipeline(
+            [Path(p) for p in args.sources],
+            Path(args.music) if args.music else None,
+            out_dir,
+            priority_keywords=args.keywords,
+            aspect_ratio=args.aspect,
+            max_duration_ms=args.duration_ms,
+            isolate_vocals=not args.no_isolate,
+            enable_stt=True,
+            style=args.style,
+            acappella_bpm=args.bpm,
+        )
+        ctx = (
+            f"Pure Human Video A Cappella ({edl.bpm} BPM, {edl.key})"
+            if song is None
+            else f"Generalized Human-to-Instrument remix on {Path(args.music).name} ({song.bpm} BPM, key {song.key_label})"
+        )
+        final_edl, report, artifacts = render_and_verify_loop(
+            edl,
+            out_dir / "human_instrument.mp4",
+            work_dir=out_dir / "passes",
+            max_passes=args.max_passes,
+            enable_audio_critic=args.critic,
+            song_context=ctx,
+        )
+        edl_path = save_edl(final_edl, out_dir / "instrument.h2i.json")
+        print(json.dumps({
+            "video_path": str(artifacts["video"]),
+            "edl_path": str(edl_path),
+            "profile_path": str(out_dir / "instrument_profile.json"),
+            "style": args.style,
+            "song_bpm": edl.bpm,
+            "song_key": edl.key,
+            "signatures_found": len(profile.signatures),
+            "melodic_samples": len(profile.melodic_notes),
+            "verification": report.model_dump(),
+        }, ensure_ascii=False, indent=2))
+        return 0
     return 1
 
 

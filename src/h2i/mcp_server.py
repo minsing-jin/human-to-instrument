@@ -197,6 +197,60 @@ def auto_human_to_instrument(
         "verification": report.model_dump(),
     }, ensure_ascii=False, indent=2)
 
+
+@mcp.tool()
+def build_human_instrument_remix(
+    source_paths: list[str],
+    out_dir: str,
+    music_path: str | None = None,
+    style: Literal["ensemble_hook", "acappella"] = "ensemble_hook",
+    acappella_bpm: float = 112.0,
+    priority_keywords: list[str] | None = None,
+    aspect_ratio: Literal["9:16", "1:1", "16:9"] = "9:16",
+    max_duration_ms: int = 18000,
+    max_passes: int = 5,
+    isolate_vocals: bool = True,
+    enable_audio_critic: bool = True,
+) -> str:
+    """Generalized Human-to-Instrument / Video A Cappella tool: compile 1..N human videos into a key-matched song remix OR pure 2x2 Video A Cappella + 5-pass RSI."""
+    from h2i.instrument import build_human_instrument_pipeline
+    odir = Path(out_dir).resolve()
+    profile, song, edl = build_human_instrument_pipeline(
+        [Path(p) for p in source_paths],
+        Path(music_path) if music_path else None,
+        odir,
+        priority_keywords=priority_keywords,
+        aspect_ratio=aspect_ratio,
+        max_duration_ms=max_duration_ms,
+        isolate_vocals=isolate_vocals,
+        enable_stt=True,
+        style=style,
+        acappella_bpm=acappella_bpm,
+    )
+    ctx = (
+        f"Pure Human Video A Cappella ({edl.bpm} BPM, {edl.key})"
+        if song is None
+        else f"Generalized Human-to-Instrument remix on {Path(music_path).name} ({song.bpm} BPM, key {song.key_label})"
+    )
+    final_edl, report, artifacts = render_and_verify_loop(
+        edl,
+        odir / "human_instrument.mp4",
+        work_dir=odir / "passes",
+        max_passes=max_passes,
+        enable_audio_critic=enable_audio_critic,
+        song_context=ctx,
+    )
+    edl_path = save_edl(final_edl, odir / "instrument.h2i.json")
+    return json.dumps({
+        "video_path": str(artifacts["video"]),
+        "edl_path": str(edl_path),
+        "profile_path": str(odir / "instrument_profile.json"),
+        "style": style,
+        "song_bpm": edl.bpm,
+        "song_key": edl.key,
+        "verification": report.model_dump(),
+    }, ensure_ascii=False, indent=2)
+
 def main() -> None:
     mcp.run()
 
