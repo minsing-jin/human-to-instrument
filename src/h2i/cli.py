@@ -94,6 +94,19 @@ def main(argv: list[str] | None = None) -> int:
     p_st.add_argument("--host", default="127.0.0.1")
     p_st.add_argument("--port", type=int, default=8765)
     p_st.add_argument("--workspace", default="tmp/studio_work", help="Directory for studio projects and renders")
+
+    # lyric-remix (JFF-style famous vocal song lyric substitution with automatic source fit_check & LyricSlotDirector)
+    p_lr = sub.add_parser("lyric-remix", help="Replace a famous vocal song's sung lyrics with human catchphrases (automatic fit_check + LyricSlotDirector)")
+    p_lr.add_argument("--sources", nargs="+", required=True, help="Input human video files")
+    p_lr.add_argument("--song", required=True, help="Famous vocal song audio/video path (with original vocals)")
+    p_lr.add_argument("--start-s", type=float, default=0.0, help="Song chorus start second")
+    p_lr.add_argument("--duration-s", type=float, default=20.0, help="Song slice duration in seconds")
+    p_lr.add_argument("--language", default="ko", help="Song lyric language (ko/en/auto)")
+    p_lr.add_argument("--intent", default="", help="Optional one-line comedy concept (leave blank for automatic direction)")
+    p_lr.add_argument("--aspect", choices=["9:16", "1:1", "16:9"], default="9:16")
+    p_lr.add_argument("--max-passes", type=int, default=3)
+    p_lr.add_argument("--critic", action="store_true", help="Enable Stage 2 Gemini native-audio critic")
+    p_lr.add_argument("--out-dir", required=True)
     args = parser.parse_args(argv)
 
     if args.cmd == "presets":
@@ -227,6 +240,33 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "studio":
         from h2i.studio_server import serve_studio
         serve_studio(host=args.host, port=args.port, workspace=Path(args.workspace))
+        return 0
+    if args.cmd == "lyric-remix":
+        from h2i.lyric_director import (
+            assess_source_fit, build_catchphrase_catalog, compose_lyric_parody_edl,
+            direct_lyric_parody, extract_song_lyric_slots,
+        )
+        out_dir = Path(args.out_dir).resolve()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        bank = analyze_sources([Path(p) for p in args.sources], out_dir / "bank", enable_stt=True, extract_thumbs=False, isolate_vocals=False)
+        fit = assess_source_fit(bank, has_vocal_song=True)
+        smap = extract_song_lyric_slots(Path(args.song), out_dir / "song", start_s=args.start_s, duration_s=args.duration_s, language=args.language)
+        catalog = build_catchphrase_catalog(bank)
+        script = direct_lyric_parody(smap, catalog, user_intent=args.intent, use_llm=True)
+        edl = compose_lyric_parody_edl(smap, bank.sources, catalog, script, out_dir, aspect_ratio=args.aspect)
+        final_edl, report, artifacts = render_and_verify_loop(
+            edl, out_dir / "lyric_parody.mp4", work_dir=out_dir / "passes",
+            max_passes=args.max_passes, enable_audio_critic=args.critic,
+            song_context=f"JFF-style Lyric Substitution Parody on {Path(args.song).name} ({smap.bpm} BPM, {smap.key_label})",
+        )
+        edl_path = save_edl(final_edl, out_dir / "lyric_parody.h2i.json")
+        print(json.dumps({
+            "video_path": str(artifacts["video"]),
+            "edl_path": str(edl_path),
+            "fit_report": fit.model_dump(),
+            "parody_script": script.model_dump(),
+            "verification": report.model_dump(),
+        }, ensure_ascii=False, indent=2))
         return 0
     return 1
 

@@ -151,6 +151,43 @@ def test_generalized_human_instrument_compiler_and_acappella(tmp_path: Path) -> 
     assert gk.backing_track.type == "none" and len(gk.tracks) == 4
     assert len(gk.tracks[0].events) >= 1 and len(gk.tracks[1].events) >= 6
 
+def test_lyric_director_fit_check_and_composite_backing(tmp_path: Path) -> None:
+    from h2i.lyric_director import (
+        CatchphraseEntry, LyricSlot, SongLyricMap, assess_source_fit,
+        compose_lyric_parody_edl, count_syllables, direct_lyric_parody,
+    )
+    from h2i.presets import render_preset_backing
+    assert count_syllables("줴줴이야!") == 4
+    assert count_syllables("L을 가져가!") == 5
+    src_mp4 = _make_synthetic_human_video(tmp_path / "friend.mp4")
+    bank = analyze_sources([src_mp4], tmp_path / "bank", extract_thumbs=False)
+    fit = assess_source_fit(bank, has_vocal_song=True)
+    assert fit.recommended_mode == "lyric_substitution"
+
+    bk_wav = render_preset_backing("funk_130", tmp_path / "bk.wav", loops=1)
+    vc_wav = render_preset_backing("funk_130", tmp_path / "vc.wav", loops=1)
+    smap = SongLyricMap(
+        song_path=str(bk_wav), vocals_wav=str(vc_wav), backing_wav=str(bk_wav),
+        duration_ms=5000, bpm=130.0, key_label="C major", scale_pitch_classes=[0, 2, 4, 5, 7, 9, 11],
+        slots=[
+            LyricSlot(slot_id="slot_01", start_ms=200, end_ms=1100, duration_ms=900, text="체포하겠어", syllables=5, median_midi=64, f0_hz=329.6, rms_db=-12.0),
+            LyricSlot(slot_id="slot_02", start_ms=1300, end_ms=2300, duration_ms=1000, text="지금 당장 손들어", syllables=7, median_midi=67, f0_hz=392.0, rms_db=-11.0),
+            LyricSlot(slot_id="slot_03", start_ms=2500, end_ms=3400, duration_ms=900, text="꼼짝 마라", syllables=4, median_midi=64, f0_hz=329.6, rms_db=-11.0),
+            LyricSlot(slot_id="slot_04", start_ms=3600, end_ms=4600, duration_ms=1000, text="체포하겠어", syllables=5, median_midi=62, f0_hz=293.7, rms_db=-11.0),
+        ],
+    )
+    cps = [
+        CatchphraseEntry(id="cp1", source_id=bank.sources[0].id, source_name="f", clip_start_ms=400, clip_end_ms=950, duration_ms=550, text="줴줴이야!", syllables=4, f0_hz=220.0),
+        CatchphraseEntry(id="cp2", source_id=bank.sources[0].id, source_name="f", clip_start_ms=1200, clip_end_ms=1800, duration_ms=600, text="L을 가져가!", syllables=5, f0_hz=260.0),
+    ]
+    script = direct_lyric_parody(smap, cps, use_llm=False)
+    assert any(a.action == "keep_original" for a in script.assignments)
+    assert any(a.action == "substitute" for a in script.assignments)
+    edl = compose_lyric_parody_edl(smap, bank.sources, cps, script, tmp_path / "out")
+    assert Path(edl.backing_track.path).exists()
+    assert len(edl.tracks[0].events) >= 2
+
+
 def test_mcp_server_exposes_expected_tools() -> None:
     presets = json.loads(list_presets())
     assert len(presets) == 5
@@ -164,4 +201,5 @@ def test_mcp_server_exposes_expected_tools() -> None:
         "render_and_verify_remix",
         "auto_human_to_instrument",
         "build_human_instrument_remix",
+        "build_lyric_parody_remix",
     }.issubset(tool_names)

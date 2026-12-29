@@ -92,25 +92,32 @@ def separate_song_stems(song_path: Path, out_dir: Path, start_s: float = 0.0, du
     device = device_check.stdout.strip() or "cpu"
 
     res = subprocess.run(
-        [py, "-m", "demucs", "--two-stems=vocals", "-n", "htdemucs", "-d", device, "-o", str(demucs_dir), str(sliced)],
+        ["nice", "-n", "19", py, "-m", "demucs", "--two-stems=vocals", "-n", "htdemucs", "--segment", "7", "-j", "1", "-d", device, "-o", str(demucs_dir), str(sliced)],
         capture_output=True, text=True, env=env,
     )
     if res.returncode != 0 and device != "cpu":
         res = subprocess.run(
-            [py, "-m", "demucs", "--two-stems=vocals", "-n", "htdemucs", "-d", "cpu", "-o", str(demucs_dir), str(sliced)],
+            ["nice", "-n", "19", py, "-m", "demucs", "--two-stems=vocals", "-n", "htdemucs", "--segment", "7", "-j", "1", "-d", "cpu", "-o", str(demucs_dir), str(sliced)],
             capture_output=True, text=True, env=env,
         )
     if res.returncode != 0:
+        shutil.rmtree(demucs_dir, ignore_errors=True)
+        sliced.unlink(missing_ok=True)
         raise RuntimeError(f"Demucs failed:\n{res.stderr[-800:]}")
 
     stem_root = demucs_dir / "htdemucs" / sliced.stem
     v_src = stem_root / "vocals.wav"
     b_src = stem_root / "no_vocals.wav"
     if not v_src.exists() or not b_src.exists():
+        shutil.rmtree(demucs_dir, ignore_errors=True)
+        sliced.unlink(missing_ok=True)
         raise FileNotFoundError(f"Demucs outputs missing under {stem_root}")
 
     shutil.copy2(v_src, vocals_out)
     shutil.copy2(b_src, backing_out)
+    # Immediately purge intermediate Demucs cache & slice so disk/RAM stay clean
+    shutil.rmtree(demucs_dir, ignore_errors=True)
+    sliced.unlink(missing_ok=True)
     return vocals_out, backing_out
 
 

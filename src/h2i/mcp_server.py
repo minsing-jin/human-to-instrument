@@ -251,6 +251,46 @@ def build_human_instrument_remix(
         "verification": report.model_dump(),
     }, ensure_ascii=False, indent=2)
 
+
+@mcp.tool()
+def build_lyric_parody_remix(
+    source_paths: list[str],
+    song_path: str,
+    out_dir: str,
+    start_s: float = 0.0,
+    duration_s: float = 20.0,
+    language: str = "ko",
+    user_intent: str = "",
+    aspect_ratio: Literal["9:16", "1:1", "16:9"] = "9:16",
+    max_passes: int = 3,
+    enable_audio_critic: bool = True,
+) -> str:
+    """JFF-style Famous-Song Lyric Substitution: automatically checks source fit, splits original song vocals/MR via Demucs, maps sung lyric slots to human catchphrases (no manual scripting required), and runs RSI verification."""
+    from h2i.lyric_director import (
+        assess_source_fit, build_catchphrase_catalog, compose_lyric_parody_edl,
+        direct_lyric_parody, extract_song_lyric_slots,
+    )
+    odir = Path(out_dir).resolve()
+    odir.mkdir(parents=True, exist_ok=True)
+    bank = analyze_sources([Path(p) for p in source_paths], odir / "bank", enable_stt=True, extract_thumbs=False, isolate_vocals=False)
+    fit = assess_source_fit(bank, has_vocal_song=True)
+    smap = extract_song_lyric_slots(Path(song_path), odir / "song", start_s=start_s, duration_s=duration_s, language=language)
+    catalog = build_catchphrase_catalog(bank)
+    script = direct_lyric_parody(smap, catalog, user_intent=user_intent, use_llm=True)
+    edl = compose_lyric_parody_edl(smap, bank.sources, catalog, script, odir, aspect_ratio=aspect_ratio)
+    final_edl, report, artifacts = render_and_verify_loop(
+        edl, odir / "lyric_parody.mp4", work_dir=odir / "passes",
+        max_passes=max_passes, enable_audio_critic=enable_audio_critic,
+        song_context=f"JFF-style Lyric Substitution Parody on {Path(song_path).name} ({smap.bpm} BPM, {smap.key_label})",
+    )
+    edl_path = save_edl(final_edl, odir / "lyric_parody.h2i.json")
+    return json.dumps({
+        "video_path": str(artifacts["video"]),
+        "edl_path": str(edl_path),
+        "fit_report": fit.model_dump(),
+        "parody_script": script.model_dump(),
+        "verification": report.model_dump(),
+    }, ensure_ascii=False, indent=2)
 def main() -> None:
     mcp.run()
 
