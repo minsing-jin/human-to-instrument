@@ -154,9 +154,9 @@ def critique_audio_with_gemini(
     mix_wav: Path,
     song_context: str = "",
     edl_summary: list[dict] | None = None,
-    model: str = "google/gemini-4-hydrogen",
+    model: str = "google/gemini-4-neon",
 ) -> AudioCriticResult | None:
-    """Stage 2 Ruthless Native-Audio Listening Critic + Structured Patch Generator via OpenRouter Gemini."""
+    """Stage 2 SOTA Native-Audio Listening Critic + Structured Patch Generator via OpenRouter Gemini 4 Neon."""
     api_key = os.environ.get("OPENROUTER_API_KEY")
     if not api_key:
         return None
@@ -167,11 +167,11 @@ def critique_audio_with_gemini(
 
     mp3_path = mix_wav.with_suffix(".critic.mp3")
     subprocess.run(
-        ["ffmpeg", "-y", "-i", str(mix_wav), "-ac", "1", "-b:a", "128k", str(mp3_path)],
+        ["ffmpeg", "-threads", "2", "-y", "-i", str(mix_wav), "-ac", "1", "-b:a", "128k", str(mp3_path)],
         check=True, capture_output=True,
     )
     b64 = base64.b64encode(mp3_path.read_bytes()).decode("ascii")
-
+    mp3_path.unlink(missing_ok=True)
     events_ctx = json.dumps(edl_summary or [], ensure_ascii=False)
     rubric = (
         "You are a ruthless professional music producer and viral remix audio critic (JFF / Schmoyoho caliber). "
@@ -605,7 +605,9 @@ def render_and_verify_loop(
             elif issue.kind == "pitch_error" and issue.event_id in ev_lookup:
                 ev = ev_lookup[issue.event_id]
                 corr_st = round(-issue.delta / 100.0, 2)
-                patches.append({"op": "update_event", "event_id": ev.id, "fields": {"pitch_shift_st": round(ev.pitch_shift_st + corr_st, 2)}})
+                lim = 3.0 if ev.pitch_mode == "preserve_contour" else 8.0
+                new_st = round(float(np.clip(ev.pitch_shift_st + corr_st, -lim, lim)), 2)
+                patches.append({"op": "update_event", "event_id": ev.id, "fields": {"pitch_shift_st": new_st}})
             elif issue.kind == "clipping":
                 patches.append({"op": "set_backing", "gain_db": round(cur_edl.backing_track.gain_db - 2.0, 1)})
             elif issue.kind == "low_vocal_snr":

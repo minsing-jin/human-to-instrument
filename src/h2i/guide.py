@@ -42,82 +42,10 @@ class SongGuide(BaseModel):
     notes: list[GuideNote] = Field(default_factory=list)
 
 
-def _find_demucs_python() -> str | None:
-    """Locate a Python interpreter that has torch + demucs installed."""
-    candidates = [sys.executable, shutil.which("python3") or "", "/Library/Frameworks/Python.framework/Versions/3.10/bin/python3"]
-    seen = set()
-    for py in candidates:
-        if not py or py in seen or not Path(py).exists():
-            continue
-        seen.add(py)
-        proc = subprocess.run([py, "-c", "import torch, demucs"], capture_output=True)
-        if proc.returncode == 0:
-            return py
-    return None
-
-
 def separate_song_stems(song_path: Path, out_dir: Path, start_s: float = 0.0, duration_s: float | None = None) -> tuple[Path, Path]:
-    """Separate a real song into (vocals.wav, no_vocals.wav) using Demucs htdemucs (MPS/CUDA/CPU)."""
-    out_dir = out_dir.resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
-    vocals_out = out_dir / "guide_vocals.wav"
-    backing_out = out_dir / "guide_backing.wav"
-    if vocals_out.exists() and backing_out.exists():
-        return vocals_out, backing_out
-
-    # Prepare trimmed 44.1kHz stereo WAV input
-    sliced = out_dir / "song_slice.wav"
-    cmd = ["ffmpeg", "-y"]
-    if start_s > 0:
-        cmd.extend(["-ss", f"{start_s:.3f}"])
-    cmd.extend(["-i", str(song_path.resolve())])
-    if duration_s is not None:
-        cmd.extend(["-t", f"{duration_s:.3f}"])
-    cmd.extend(["-ar", str(SR), "-ac", "2", str(sliced)])
-    subprocess.run(cmd, check=True, capture_output=True)
-
-    py = _find_demucs_python()
-    import os
-    env = os.environ.copy()
-    cert_proc = subprocess.run([py, "-c", "import certifi; print(certifi.where())"], capture_output=True, text=True)
-    if cert_proc.returncode == 0 and cert_proc.stdout.strip():
-        env["SSL_CERT_FILE"] = cert_proc.stdout.strip()
-        env["REQUESTS_CA_BUNDLE"] = cert_proc.stdout.strip()
-
-    demucs_dir = out_dir / "_demucs"
-    device_check = subprocess.run(
-        [py, "-c", "import torch; print('mps' if torch.backends.mps.is_available() else ('cuda' if torch.cuda.is_available() else 'cpu'))"],
-        check=True, capture_output=True, text=True,
-    )
-    device = device_check.stdout.strip() or "cpu"
-
-    res = subprocess.run(
-        ["nice", "-n", "19", py, "-m", "demucs", "--two-stems=vocals", "-n", "htdemucs", "--segment", "7", "-j", "1", "-d", device, "-o", str(demucs_dir), str(sliced)],
-        capture_output=True, text=True, env=env,
-    )
-    if res.returncode != 0 and device != "cpu":
-        res = subprocess.run(
-            ["nice", "-n", "19", py, "-m", "demucs", "--two-stems=vocals", "-n", "htdemucs", "--segment", "7", "-j", "1", "-d", "cpu", "-o", str(demucs_dir), str(sliced)],
-            capture_output=True, text=True, env=env,
-        )
-    if res.returncode != 0:
-        shutil.rmtree(demucs_dir, ignore_errors=True)
-        sliced.unlink(missing_ok=True)
-        raise RuntimeError(f"Demucs failed:\n{res.stderr[-800:]}")
-
-    stem_root = demucs_dir / "htdemucs" / sliced.stem
-    v_src = stem_root / "vocals.wav"
-    b_src = stem_root / "no_vocals.wav"
-    if not v_src.exists() or not b_src.exists():
-        shutil.rmtree(demucs_dir, ignore_errors=True)
-        sliced.unlink(missing_ok=True)
-        raise FileNotFoundError(f"Demucs outputs missing under {stem_root}")
-
-    shutil.copy2(v_src, vocals_out)
-    shutil.copy2(b_src, backing_out)
-    # Immediately purge intermediate Demucs cache & slice so disk/RAM stay clean
-    shutil.rmtree(demucs_dir, ignore_errors=True)
-    sliced.unlink(missing_ok=True)
+    """Cloud-API-first stem separation (Modal BS-RoFormer/Stem-Fission, LALAL.AI v1, or zero-ML FFmpeg Mid-Side)."""
+    from h2i.cloud_api import separate_stems_cloud
+    vocals_out, backing_out, _provider = separate_stems_cloud(song_path, out_dir, start_s=start_s, duration_s=duration_s)
     return vocals_out, backing_out
 
 

@@ -152,11 +152,15 @@ def test_generalized_human_instrument_compiler_and_acappella(tmp_path: Path) -> 
     assert len(gk.tracks[0].events) >= 1 and len(gk.tracks[1].events) >= 6
 
 def test_lyric_director_fit_check_and_composite_backing(tmp_path: Path) -> None:
+    from h2i.cloud_api import available_cloud_providers
     from h2i.lyric_director import (
         CatchphraseEntry, LyricSlot, SongLyricMap, assess_source_fit,
-        compose_lyric_parody_edl, count_syllables, direct_lyric_parody,
+        compose_lyric_parody_edl, count_syllables, detect_p_center_offset_ms,
+        direct_lyric_parody,
     )
     from h2i.presets import render_preset_backing
+    provs = available_cloud_providers()
+    assert "stems" in provs and "stt" in provs
     assert count_syllables("줴줴이야!") == 4
     assert count_syllables("L을 가져가!") == 5
     src_mp4 = _make_synthetic_human_video(tmp_path / "friend.mp4")
@@ -186,6 +190,8 @@ def test_lyric_director_fit_check_and_composite_backing(tmp_path: Path) -> None:
     edl = compose_lyric_parody_edl(smap, bank.sources, cps, script, tmp_path / "out")
     assert Path(edl.backing_track.path).exists()
     assert len(edl.tracks[0].events) >= 2
+    p_off = detect_p_center_offset_ms(bank.sources[0].audio_path, 400, 950)
+    assert 0 <= p_off <= 160
 
 
 def test_mcp_server_exposes_expected_tools() -> None:

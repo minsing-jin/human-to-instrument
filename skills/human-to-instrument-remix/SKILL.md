@@ -29,9 +29,12 @@ Choose the mode matching the user's reference style:
 
 Any 1..N human videos can be compiled automatically into a key-aware `HumanInstrumentProfile` (Complete Untruncated Signature Catchphrases + Melodic Vowels + Human Beatbox Percussion):
 
+- **Commercial-API-First Editing Agent (ZERO local ML models!)**:
+  - Cloud Ears/STT: `GROQ_API_KEY` (`whisper-large-v3-turbo`), `DEEPGRAM_API_KEY` (`nova-3`), or `OPENROUTER_API_KEY` (`google/gemini-4-neon` native audio — hears Korean memes & K-pop singing directly!).
+  - Cloud Stem Separation: `H2I_STEM_API_URL` (Modal BS-RoFormer-1297 / Meta Stem Fission v1-Small, ~$0.004/song), `LALAL_API_KEY` (LALAL.AI v1), or zero-ML FFmpeg stereo Mid-Side fallback.
+  - SOTA Creative Director & Critic: `anthropic/claude-opus-5.6` (lyric comedy editing) + `google/gemini-4-neon` (native-audio quality gate) + P-Center vowel-attack beat alignment.
 - **Famous-Song Lyric Substitution Parody (RECOMMENDED for spoken memes/catchphrases — JFF `황정민 - Kitsch` / `성기훈 - 얼음` style)**:
-  `h2i lyric-remix --sources <vid1.mp4> [vid2.mp4 ...] --song <famous_vocal_song.mp3|m4a> --start-s 48 --duration-s 20 --critic --out-dir ./work`
-  *(Automatically checks source fit, splits original vocals/MR via Demucs, keeps 1–2 setup lines by the original singer so the hit song is instantly recognizable, and replaces the chorus hooks with syllable/melody-matched human catchphrases!)*
+  `h2i lyric-remix --sources <vid1.mp4> [vid2.mp4 ...] --song <famous_vocal_song.mp3|m4a> --start-s 65 --duration-s 20 --critic --out-dir ./work`
 - **Pure Human Video A Cappella (ONLY when sources have clean sustained vowels — verified by `assess_source_fit`)**:
   `h2i instrument --sources <vid1.mp4> [vid2.mp4 ...] --style acappella --bpm 112 --keywords <catchphrase1> --critic --max-passes 5 --out-dir ./work`
 - **Gokseong Hybrid (alternating melodic syllable pitch-riff sequencer bars + 100% full uncut catchphrase punchline bars)**:

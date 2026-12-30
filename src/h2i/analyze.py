@@ -127,52 +127,35 @@ def _segment_audio(y: np.ndarray, sr: int = SR) -> list[tuple[int, int]]:
     return dedup
 
 
-_WHISPER_MODEL = None
-
-
 def _try_transcribe_speech(wav_path: Path) -> tuple[list[dict], list[tuple[int, int, str]]]:
-    """Optional faster-whisper transcription returning (words, natural_phrases)."""
-    global _WHISPER_MODEL
-    try:
-        from faster_whisper import WhisperModel  # type: ignore
-    except Exception:
-        return [], []
-    try:
-        if _WHISPER_MODEL is None:
-            _WHISPER_MODEL = WhisperModel("base", device="cpu", compute_type="int8")
-        segs, _ = _WHISPER_MODEL.transcribe(str(wav_path), word_timestamps=True, vad_filter=True)
-        words: list[dict] = []
-        phrases: list[tuple[int, int, str]] = []
-        for seg in segs:
-            txt = (seg.text or "").strip()
-            s_ms = int(seg.start * 1000)
-            e_ms = int(seg.end * 1000)
-            if txt and 220 <= (e_ms - s_ms) <= 3200:
-                phrases.append((s_ms, e_ms, txt))
-            for w in getattr(seg, "words", None) or []:
-                wt = (w.word or "").strip()
-                if wt:
-                    words.append({
-                        "start_ms": int(w.start * 1000),
-                        "end_ms": int(w.end * 1000),
-                        "text": wt,
-                    })
-            # Also carve punchy 2-4 word sub-clauses (0.5s - 1.8s) ideal for rap bars
-            seg_words = [w for w in (getattr(seg, "words", None) or []) if (w.word or "").strip()]
-            i = 0
-            while i < len(seg_words):
-                ws = int(seg_words[i].start * 1000)
-                j = i
-                while j + 1 < len(seg_words) and (int(seg_words[j + 1].end * 1000) - ws) <= 1450:
-                    j += 1
-                we = int(seg_words[j].end * 1000)
-                sub_txt = " ".join((w.word or "").strip() for w in seg_words[i: j + 1]).strip()
-                if sub_txt and 320 <= (we - ws) <= 1650:
-                    phrases.append((ws, we, sub_txt))
-                i = j + 1
-        return words, phrases
-    except Exception:
-        return [], []
+    """Commercial cloud transcription (Groq / Deepgram / Gemini 4 Neon) — ZERO local Whisper models."""
+    from h2i.cloud_api import transcribe_audio_cloud
+    segs = transcribe_audio_cloud(wav_path, language="ko", mode="speech")
+    words: list[dict] = []
+    phrases: list[tuple[int, int, str]] = []
+    for seg in segs:
+        txt = str(seg.get("text", "")).strip()
+        s_ms = int(seg.get("s", 0))
+        e_ms = int(seg.get("e", s_ms + 300))
+        if txt and 220 <= (e_ms - s_ms) <= 3200:
+            phrases.append((s_ms, e_ms, txt))
+        seg_words = seg.get("words") or []
+        for w in seg_words:
+            wt = str(w.get("w", "")).strip()
+            if wt:
+                words.append({"start_ms": int(w["s"]), "end_ms": int(w["e"]), "text": wt})
+        i = 0
+        while i < len(seg_words):
+            ws = int(seg_words[i]["s"])
+            j = i
+            while j + 1 < len(seg_words) and (int(seg_words[j + 1]["e"]) - ws) <= 1450:
+                j += 1
+            we = int(seg_words[j]["e"])
+            sub_txt = " ".join(str(w.get("w", "")).strip() for w in seg_words[i : j + 1]).strip()
+            if sub_txt and 320 <= (we - ws) <= 1650:
+                phrases.append((ws, we, sub_txt))
+            i = j + 1
+    return words, phrases
 
 def analyze_reference_music(music_path: Path, work_dir: Path) -> MusicAnalysis:
     wav = extract_audio_wav(music_path, work_dir / f"ref_music_{music_path.stem}.wav")

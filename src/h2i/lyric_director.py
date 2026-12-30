@@ -165,35 +165,36 @@ def assess_source_fit(bank: ClipBank, has_vocal_song: bool = False) -> SourceFit
 
 
 def _transcribe_wav_isolated(wav_path: Path, language: str | None = None) -> list[dict]:
-    """Run faster-whisper in a short-lived subprocess (1 CPU thread) so model RAM is 100% freed on exit."""
-    script = r"""
-import json, sys
-from faster_whisper import WhisperModel
-wav_path, lang = sys.argv[1], sys.argv[2]
-wm = WhisperModel("base", device="cpu", compute_type="int8", cpu_threads=1)
-kwargs = {"vad_filter": True, "word_timestamps": True}
-if lang and lang != "auto":
-    kwargs["language"] = lang
-segs, _ = wm.transcribe(wav_path, **kwargs)
-out = []
-for s in segs:
-    words = [{"w": w.word.strip(), "s": int(round(w.start*1000)), "e": int(round(w.end*1000))} for w in (s.words or []) if w.word.strip()]
-    out.append({"s": int(round(s.start*1000)), "e": int(round(s.end*1000)), "text": s.text.strip(), "words": words})
-print(json.dumps(out, ensure_ascii=False))
-"""
-    env = os.environ.copy()
-    env.update({"OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"})
-    proc = subprocess.run(
-        ["nice", "-n", "19", sys.executable, "-c", script, str(wav_path), language or "auto"],
-        capture_output=True, text=True, env=env, check=False,
-    )
-    if proc.returncode != 0 or not proc.stdout.strip():
-        return []
-    try:
-        return json.loads(proc.stdout.strip().splitlines()[-1])
-    except Exception:
-        return []
+    """Commercial cloud lyric transcription (Gemini 4 Neon native audio / Groq / Deepgram) — ZERO local Whisper!"""
+    from h2i.cloud_api import transcribe_audio_cloud
+    return transcribe_audio_cloud(wav_path, language=language, mode="song")
 
+
+def detect_p_center_offset_ms(audio_path: str | Path, clip_start_ms: int, clip_end_ms: int) -> int:
+    """Measure perceptual beat-hit offset (P-Center: first strong vowel attack) inside a speech clip.
+
+    Aligning `timeline_start_ms = target_beat_ms - p_center_offset_ms` puts the stressed vowel
+    (not leading breath/consonants) DEAD-ON the musical beat!
+    """
+    try:
+        y, sr = sf.read(str(audio_path), dtype="float32", always_2d=False)
+        if y.ndim > 1:
+            y = np.mean(y, axis=1)
+        s0 = max(0, int(clip_start_ms * sr / 1000))
+        s1 = min(len(y), int(min(clip_end_ms, clip_start_ms + 320) * sr / 1000))
+        seg = y[s0:s1]
+        if len(seg) < int(sr * 0.04):
+            return 0
+        hop = max(64, int(sr * 0.005))  # 5ms precision
+        rms = librosa.feature.rms(y=seg, frame_length=512, hop_length=hop)[0]
+        pk = float(np.max(rms) + 1e-9)
+        hits = np.where(rms >= pk * 0.55)[0]
+        if len(hits) == 0:
+            return 0
+        offset_ms = int(hits[0] * hop * 1000 / sr)
+        return int(np.clip(offset_ms, 0, 160))
+    except Exception:
+        return 0
 
 def _measure_vocal_pitch_and_rms(y: np.ndarray, sr: int, s_ms: int, e_ms: int) -> tuple[int, float, float]:
     s0 = max(0, int(s_ms * sr / 1000))
@@ -433,50 +434,33 @@ def direct_lyric_parody(
     if not catchphrases or not song_map.slots:
         return ParodyScript(title="Empty Parody", concept="No slots or catchphrases found.", assignments=[])
 
-    api_key = os.environ.get("OPENROUTER_API_KEY") if use_llm else None
-    if not api_key:
-        return _direct_deterministic(song_map, catchphrases, user_intent=user_intent)
-
-    import requests
-
-    slots_brief = [
-        {"slot_id": s.slot_id, "t": f"{s.start_ms}-{s.end_ms}ms", "dur_ms": s.duration_ms, "syl": s.syllables, "lyric": s.text, "midi": s.median_midi}
-        for s in song_map.slots
-    ]
-    cp_brief = [
-        {"id": c.id, "src": c.source_name, "dur_ms": c.duration_ms, "syl": c.syllables, "text": c.text, "f0_hz": c.f0_hz}
-        for c in catchphrases
-    ]
-    prompt = (
-        "You are a viral Korean/Global music-video parody director like JFF (제프프 '황정민 - Kitsch', '성기훈 - 얼음').\n"
-        "Map the human catchphrases onto the famous song's exact sung lyric slots so it sounds like the people are REALLY singing the hit song!\n"
-        f"Song BPM={song_map.bpm}, Key={song_map.key_label}. Optional user intent: {user_intent or '(auto — create the funniest musical contrast!)'}\n"
-        f"SONG LYRIC SLOTS:\n{json.dumps(slots_brief, ensure_ascii=False)}\n"
-        f"HUMAN CATCHPHRASES:\n{json.dumps(cp_brief, ensure_ascii=False)}\n"
-        "DIRECTOR RULES:\n"
-        "1. Keep 1-2 short setup lines as action='keep_original' (e.g. slot_01) so the listener immediately recognizes the famous song, then substitute 70-85% of the remaining slots — especially the iconic chorus hook — with the funniest fitting catchphrases!\n"
-        "2. Match DURATION & SYLLABLES closely (never squeeze a 2500ms phrase into a 700ms slot!).\n"
-        "3. Rotate across ALL different speakers/sources (diverse cast, comedic call-and-response story arc).\n"
-        "4. pitch_mode: default to 'preserve_contour' (gentle Rubber Band R3 chord matching, ZERO metallic artifacts!) or 'none' for raw comedic shouts. Avoid 'follow_guide' on spoken dialogue.\n"
-        "Return ONLY valid JSON: {\"title\": \"...\", \"concept\": \"...\", \"assignments\": [{\"slot_id\": \"slot_01\", \"action\": \"keep_original|substitute\", \"catchphrase_id\": \"...|null\", \"pitch_mode\": \"preserve_contour|none|follow_guide\", \"caption_override\": \"...\", \"rationale\": \"...\"}]}"
-    )
-    try:
-        resp = requests.post(
-            "https://openrouter.ai/api/v1/chat/completions",
-            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-            json={
-                "model": "google/gemini-4-hydrogen",
-                "messages": [{"role": "user", "content": prompt}],
-                "temperature": 0.35,
-                "max_tokens": 1200,
-            },
-            timeout=35,
+    if use_llm:
+        from h2i.cloud_api import call_sota_director_json
+        slots_brief = [
+            {"slot_id": s.slot_id, "t": f"{s.start_ms}-{s.end_ms}ms", "dur_ms": s.duration_ms, "syl": s.syllables, "lyric": s.text, "midi": s.median_midi}
+            for s in song_map.slots
+        ]
+        cp_brief = [
+            {"id": c.id, "src": c.source_name, "dur_ms": c.duration_ms, "syl": c.syllables, "text": c.text, "f0_hz": c.f0_hz}
+            for c in catchphrases
+        ]
+        prompt = (
+            "You are a viral Korean/Global music-video parody editor like JFF (제프프 '황정민 - Kitsch', '성기훈 - 얼음', '곡성 리믹스').\n"
+            "Map human catchphrases onto the famous song's exact sung lyric slots so listeners feel the people are REALLY singing the hit song!\n"
+            f"Song BPM={song_map.bpm}, Key={song_map.key_label}. Optional user intent: {user_intent or '(auto — maximize phonetic/rhythmic comedy contrast!)'}\n"
+            f"SONG LYRIC SLOTS:\n{json.dumps(slots_brief, ensure_ascii=False)}\n"
+            f"HUMAN CATCHPHRASES:\n{json.dumps(cp_brief, ensure_ascii=False)}\n"
+            "DIRECTOR RULES:\n"
+            "1. Keep 1-2 short setup lines as action='keep_original' (e.g. slot_01) so the hit song is instantly recognizable, then substitute 70-85% of the remaining slots — especially the chorus hooks — with hilarious fitting catchphrases!\n"
+            "2. Match DURATION & SYLLABLES tightly (never cram a 2000ms line into a 600ms slot!).\n"
+            "3. Rotate across ALL different speakers/sources (diverse cast, comedic call-and-response story arc).\n"
+            "4. pitch_mode: use 'preserve_contour' (gentle Rubber Band R3 chord matching, ZERO metallic artifacts!) or 'none' for raw comedic shouts.\n"
+            "Return ONLY valid JSON: {\"title\": \"...\", \"concept\": \"...\", \"assignments\": [{\"slot_id\": \"slot_01\", \"action\": \"keep_original|substitute\", \"catchphrase_id\": \"...|null\", \"pitch_mode\": \"preserve_contour|none\", \"caption_override\": \"...\", \"rationale\": \"...\"}]}"
         )
-        if resp.status_code == 200:
-            raw = resp.json()["choices"][0]["message"]["content"]
-            m = re.search(r"\{.*\}", raw, re.DOTALL)
-            if m:
-                parsed = ParodyScript.model_validate_json(m.group(0))
+        parsed_dict = call_sota_director_json(prompt, prefer_model="anthropic/claude-opus-5.6", max_tokens=1600)
+        if parsed_dict:
+            try:
+                parsed = ParodyScript.model_validate(parsed_dict)
                 valid_cp = {c.id for c in catchphrases}
                 valid_slots = {s.slot_id for s in song_map.slots}
                 cleaned: list[SlotAssignment] = []
@@ -490,9 +474,8 @@ def direct_lyric_parody(
                 if any(a.action == "substitute" for a in cleaned):
                     parsed.assignments = cleaned
                     return parsed
-    except Exception:
-        pass
-
+            except Exception:
+                pass
     return _direct_deterministic(song_map, catchphrases, user_intent=user_intent)
 
 
@@ -578,13 +561,15 @@ def compose_lyric_parody_edl(
         cp = cp_by_id.get(a.catchphrase_id or "")
         if cp is None:
             continue
-        # Snap onset to nearest real song beat within +/-160ms so every meme enters dead-on-the-beat!
+        # P-Center Beat Alignment: shift start earlier by clip's vowel attack offset so stressed vowel hits DEAD-ON the beat!
+        src_obj = next((s for s in sources if s.id == cp.source_id), None)
+        p_off = detect_p_center_offset_ms(src_obj.audio_path, cp.clip_start_ms, cp.clip_end_ms) if src_obj else 0
         raw_t0 = sl.start_ms
         if song_map.beats_ms:
             nb = min(song_map.beats_ms, key=lambda b: abs(b - raw_t0))
-            if abs(nb - raw_t0) <= 160:
+            if abs(nb - raw_t0) <= 180:
                 raw_t0 = nb
-        t0 = max(last_end_ms + 30, raw_t0)
+        t0 = max(last_end_ms + 25, max(0, raw_t0 - p_off))
         next_starts = [slot_by_id[na.slot_id].start_ms for na in sorted_assigns[idx_a + 1 :] if na.slot_id in slot_by_id]
         next_bound = (min(next_starts) - 25) if next_starts else (song_map.duration_ms - 20)
         desired_end = max(sl.end_ms, t0 + cp.duration_ms + 35)

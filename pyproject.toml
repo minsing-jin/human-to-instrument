@@ -20,12 +20,11 @@ dependencies = [
     "pillow>=10.0",
     "matplotlib>=3.8",
     "mcp>=1.2",
+    "requests>=2.31",
 ]
 
 [project.optional-dependencies]
-stems = ["demucs>=4.0", "torch>=2.1"]
-stt = ["faster-whisper>=1.0"]
-
+dev = ["pytest>=8.0"]
 [project.scripts]
 h2i = "h2i.cli:main"
 h2i-mcp = "h2i.mcp_server:main"
