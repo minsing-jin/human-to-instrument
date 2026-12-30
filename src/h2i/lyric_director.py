@@ -455,11 +455,15 @@ def direct_lyric_parody(
             "2. Match DURATION & SYLLABLES tightly (never cram a 2000ms line into a 600ms slot!).\n"
             "3. Rotate across ALL different speakers/sources (diverse cast, comedic call-and-response story arc).\n"
             "4. pitch_mode: use 'preserve_contour' (gentle Rubber Band R3 chord matching, ZERO metallic artifacts!) or 'none' for raw comedic shouts.\n"
-            "Return ONLY valid JSON: {\"title\": \"...\", \"concept\": \"...\", \"assignments\": [{\"slot_id\": \"slot_01\", \"action\": \"keep_original|substitute\", \"catchphrase_id\": \"...|null\", \"pitch_mode\": \"preserve_contour|none\", \"caption_override\": \"...\", \"rationale\": \"...\"}]}"
+            "Return ONLY compact valid JSON (keep each rationale under 15 words): {\"title\": \"...\", \"concept\": \"...\", \"assignments\": [{\"slot_id\": \"slot_01\", \"action\": \"keep_original|substitute\", \"catchphrase_id\": \"...|null\", \"pitch_mode\": \"preserve_contour|none\", \"caption_override\": \"...|null\", \"rationale\": \"...\"}]}"
         )
-        parsed_dict = call_sota_director_json(prompt, prefer_model="anthropic/claude-opus-5.6", max_tokens=1600)
-        if parsed_dict:
+        parsed_dict = call_sota_director_json(prompt, prefer_model=None, max_tokens=3200)
+        if parsed_dict and isinstance(parsed_dict.get("assignments"), list):
             try:
+                # Sanitize null pitch_mode on keep_original slots before Pydantic validation
+                for item in parsed_dict["assignments"]:
+                    if isinstance(item, dict) and item.get("pitch_mode") not in ("follow_guide", "preserve_contour", "none"):
+                        item["pitch_mode"] = "preserve_contour"
                 parsed = ParodyScript.model_validate(parsed_dict)
                 valid_cp = {c.id for c in catchphrases}
                 valid_slots = {s.slot_id for s in song_map.slots}

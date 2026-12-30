@@ -29,6 +29,42 @@ import requests
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 
 
+def _strip_omp_model_id(raw: str) -> str:
+    """Convert omp role spec like 'openrouter/anthropic/claude-opus-5.6:high' -> 'anthropic/claude-opus-5.6'."""
+    s = raw.strip().strip('"').strip("'")
+    if s.startswith("openrouter/"):
+        s = s[len("openrouter/"):]
+    elif s.startswith("opengateway/"):
+        s = s[len("opengateway/"):]
+    if ":" in s:
+        s = s.split(":", 1)[0]
+    return s
+
+
+def resolve_omp_model_roles() -> dict[str, str]:
+    """Read user's global ~/.omp/agent/config.yml modelRoles so h2i uses the exact same SOTA models as omp."""
+    defaults = {
+        "director": os.environ.get("H2I_DIRECTOR_MODEL") or "anthropic/claude-opus-5.6",
+        "audio": os.environ.get("H2I_AUDIO_MODEL") or "google/gemini-4-neon",
+    }
+    cfg_path = Path.home() / ".omp" / "agent" / "config.yml"
+    if not cfg_path.exists():
+        return defaults
+    try:
+        txt = cfg_path.read_text(encoding="utf-8")
+        m_def = re.search(r'^\s*default:\s*([^\n#]+)', txt, flags=re.M)
+        m_vis = re.search(r'^\s*vision:\s*([^\n#]+)', txt, flags=re.M)
+        if not os.environ.get("H2I_DIRECTOR_MODEL") and m_def:
+            cand = _strip_omp_model_id(m_def.group(1))
+            if "/" in cand:
+                defaults["director"] = cand
+        if not os.environ.get("H2I_AUDIO_MODEL") and m_vis:
+            cand = _strip_omp_model_id(m_vis.group(1))
+            if "/" in cand:
+                defaults["audio"] = cand
+    except Exception:
+        pass
+    return defaults
 def _encode_audio_mp3_b64(audio_path: Path, max_seconds: float | None = 35.0) -> str:
     """Convert any WAV/MP4/M4A cleanly into a compact 96kbps MP3 base64 string for native-audio cloud APIs."""
     tmp_mp3 = audio_path.with_suffix(".cloud.mp3")
@@ -362,14 +398,15 @@ def separate_stems_cloud(
 def call_sota_director_json(
     prompt: str,
     audio_path: Path | None = None,
-    prefer_model: str = "anthropic/claude-opus-5.6",
+    prefer_model: str | None = None,
     max_tokens: int = 2000,
 ) -> dict[str, Any] | None:
-    """Call SOTA creative editing LLM (Claude Opus 5.6 for text/script, Gemini 4 Neon when audio is attached)."""
+    """Call SOTA creative editing LLM synced to user's omp modelRoles (Claude Opus 5.6 text / Gemini 4 Neon audio)."""
     api_key = os.environ.get("OPENROUTER_API_KEY")
     if not api_key:
         return None
-    use_model = "google/gemini-4-neon" if audio_path is not None else prefer_model
+    roles = resolve_omp_model_roles()
+    use_model = roles["audio"] if audio_path is not None else (prefer_model or roles["director"])
     content: Any = prompt
     if audio_path is not None and audio_path.exists():
         b64 = _encode_audio_mp3_b64(audio_path, max_seconds=30.0)
