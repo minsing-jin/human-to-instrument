@@ -73,6 +73,8 @@ class SongLyricMap(BaseModel):
     song_path: str
     vocals_wav: str
     backing_wav: str
+    original_slice_wav: str | None = None
+    has_clean_instrumental: bool = False
     duration_ms: int
     bpm: float
     key_label: str
@@ -204,8 +206,8 @@ def _measure_vocal_pitch_and_rms(y: np.ndarray, sr: int, s_ms: int, e_ms: int) -
         return 60, 261.6, -40.0
     rms_db = round(float(20.0 * np.log10(np.sqrt(np.mean(seg ** 2)) + 1e-9)), 1)
     y64 = seg.astype(np.float64)
-    f0, t = pw.dio(y64, sr, f0_floor=80.0, f0_ceil=880.0, frame_period=10.0)
-    f0 = pw.stonemask(y64, f0, t, sr)
+    # harvest stays voiced on residual-noisy vocal estimates where dio drops out (and then fell back to MIDI 60)
+    f0, _t = pw.harvest(y64, sr, f0_floor=80.0, f0_ceil=1000.0, frame_period=10.0)
     v = f0[f0 > 0]
     if len(v) < 3:
         return 60, 261.6, rms_db
@@ -252,11 +254,28 @@ def extract_song_lyric_slots(
     duration_s: float = 20.0,
     language: str | None = "ko",
     use_whisper: bool = True,
+    instrumental_path: Path | None = None,
 ) -> SongLyricMap:
-    """Demucs-split a real song and extract its exact sung lyric phrase slots + melody F0."""
+    """Cloud-API-first song lyric slot extraction + optional zero-ML clean instrumental MR sync."""
     out_dir = out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
-    vocals_wav, backing_wav = separate_song_stems(song_path, out_dir, start_s=start_s, duration_s=duration_s)
+
+    orig_slice = out_dir / "original_slice.wav"
+    cmd = ["ffmpeg", "-threads", "2", "-y"]
+    if start_s > 0:
+        cmd.extend(["-ss", f"{start_s:.3f}"])
+    cmd.extend(["-i", str(song_path.resolve()), "-t", f"{duration_s:.3f}", "-ar", str(SR), "-ac", "2", str(orig_slice)])
+    subprocess.run(cmd, check=True, capture_output=True)
+
+    has_clean_mr = instrumental_path is not None and instrumental_path.exists()
+    if has_clean_mr:
+        from h2i.cloud_api import align_clean_instrumental_with_song, estimate_vocals_from_instrumental
+        backing_wav, _mr_off = align_clean_instrumental_with_song(
+            orig_slice, instrumental_path, out_dir / "guide_backing.wav", search_start_s=start_s, sr=SR,
+        )
+        vocals_wav = estimate_vocals_from_instrumental(orig_slice, backing_wav, out_dir / "guide_vocals.wav")
+    else:
+        vocals_wav, backing_wav = separate_song_stems(song_path, out_dir, start_s=start_s, duration_s=duration_s)
 
     song_key = analyze_song_key_and_grid(backing_wav)
     yv, sr = sf.read(str(vocals_wav), dtype="float32", always_2d=False)
@@ -266,7 +285,7 @@ def extract_song_lyric_slots(
 
     raw_phrases: list[tuple[int, int, str]] = []
     if use_whisper:
-        segs = _transcribe_wav_isolated(vocals_wav, language=language)
+        segs = _transcribe_wav_isolated(orig_slice, language=language)
         for seg in segs:
             words = seg.get("words") or []
             if not words:
@@ -325,6 +344,8 @@ def extract_song_lyric_slots(
         song_path=str(song_path.resolve()),
         vocals_wav=str(vocals_wav.resolve()),
         backing_wav=str(backing_wav.resolve()),
+        original_slice_wav=str(orig_slice.resolve()),
+        has_clean_instrumental=has_clean_mr,
         duration_ms=total_ms,
         bpm=song_key.bpm,
         key_label=song_key.key_label,
@@ -361,7 +382,7 @@ def build_catchphrase_catalog(bank: ClipBank, max_entries: int = 16) -> list[Cat
             duration_ms=c.duration_ms,
             text=c.text,
             syllables=count_syllables(c.text),
-            f0_hz=c.f0_hz if c.f0_hz > 0 else 180.0,
+            f0_hz=c.f0_hz,
             energy_label="high" if c.rms_db > -15.0 else "medium",
         ))
         if len(out) >= max_entries:
@@ -496,9 +517,13 @@ def compose_lyric_parody_edl(
     out_dir = out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1) Build seamless composite_backing.wav: MR + original artist ONLY during non-substituted windows!
+    # 1) Build seamless composite_backing.wav:
+    #    - Clean MR mode: crossfade 100% original studio mix (keep_original) <-> 100% clean MR (substitute, 0% vocal bleed!)
+    #    - Stem-split mode: MR + (vocals * mask)
     bk, sr_b = sf.read(song_map.backing_wav, dtype="float32", always_2d=True)
-    vc, sr_v = sf.read(song_map.vocals_wav, dtype="float32", always_2d=True)
+    use_orig_xfade = song_map.has_clean_instrumental and bool(song_map.original_slice_wav and Path(song_map.original_slice_wav).exists())
+    top_path = song_map.original_slice_wav if use_orig_xfade else song_map.vocals_wav
+    vc, _ = sf.read(str(top_path), dtype="float32", always_2d=True)
     n = min(len(bk), len(vc))
     bk = bk[:n]
     vc = vc[:n]
@@ -510,24 +535,49 @@ def compose_lyric_parody_edl(
     slot_by_id = {s.slot_id: s for s in song_map.slots}
     cp_by_id = {c.id: c for c in catchphrases}
 
-    # Start with original vocal audible on setup/chorus fills, smoothly mute (0.0) wherever a human replaces the singer!
-    voc_mask = np.ones(n, dtype=np.float32)
-    fade_n = int(sr_b * 0.040)  # 40ms silky crossfade
-    subst_windows: list[tuple[int, int]] = []
-    for a in script.assignments:
-        if a.action == "substitute" and a.slot_id in slot_by_id and a.catchphrase_id in cp_by_id:
-            sl = slot_by_id[a.slot_id]
-            cp = cp_by_id[a.catchphrase_id]
-            # Mute covers the full extent of BOTH the original lyric slot AND the full substituted catchphrase!
-            w0 = max(0, sl.start_ms - 50)
-            w1 = min(song_map.duration_ms, max(sl.end_ms + 80, sl.start_ms + cp.duration_ms + 80))
-            subst_windows.append((w0, w1))
+    sorted_assigns = sorted(
+        [a for a in script.assignments if a.slot_id in slot_by_id],
+        key=lambda a: slot_by_id[a.slot_id].start_ms,
+    )
+    planned_events: list[tuple[SlotAssignment, LyricSlot, CatchphraseEntry, int, int]] = []
+    last_end_ms = 0
+    for idx_a, a in enumerate(sorted_assigns):
+        sl = slot_by_id[a.slot_id]
+        if a.action != "substitute":
+            continue
+        cp = cp_by_id.get(a.catchphrase_id or "")
+        if cp is None:
+            continue
+        src_obj = next((s for s in sources if s.id == cp.source_id), None)
+        p_off = detect_p_center_offset_ms(src_obj.audio_path, cp.clip_start_ms, cp.clip_end_ms) if src_obj else 0
+        raw_t0 = sl.start_ms
+        if song_map.beats_ms:
+            nb = min(song_map.beats_ms, key=lambda b: abs(b - raw_t0))
+            if abs(nb - raw_t0) <= 180:
+                raw_t0 = nb
+        t0 = max(last_end_ms + 30, max(0, raw_t0 - p_off))
+        next_starts = [slot_by_id[na.slot_id].start_ms for na in sorted_assigns[idx_a + 1 :] if na.slot_id in slot_by_id]
+        next_bound = (min(next_starts) - 25) if next_starts else (song_map.duration_ms - 20)
+        desired_end = max(sl.end_ms, t0 + cp.duration_ms + 35)
+        if next_bound - t0 < cp.duration_ms:
+            if idx_a + 1 < len(sorted_assigns) and sorted_assigns[idx_a + 1].action == "substitute":
+                next_bound = min(song_map.duration_ms - 20, desired_end)
+            else:
+                continue
+        t1 = min(song_map.duration_ms - 20, next_bound, desired_end)
+        if t1 - t0 < cp.duration_ms:
+            continue
+        planned_events.append((a, sl, cp, t0, t1))
+        last_end_ms = t1
 
-    for w0, w1 in subst_windows:
+    voc_mask = np.ones(n, dtype=np.float32)
+    fade_n = int(sr_b * 0.045)
+    for _a, sl, _cp, t0, t1 in planned_events:
+        w0 = max(0, min(sl.start_ms, t0) - 45)
+        w1 = min(song_map.duration_ms, max(sl.end_ms, t1) + 65)
         i0 = max(0, int(w0 * sr_b / 1000))
         i1 = min(n, int(w1 * sr_b / 1000))
         voc_mask[i0:i1] = 0.0
-        # Smooth ramp down into mute & ramp up out of mute
         fo_s = max(0, i0 - fade_n)
         if i0 > fo_s:
             voc_mask[fo_s:i0] = np.minimum(voc_mask[fo_s:i0], np.linspace(1.0, 0.0, i0 - fo_s, dtype=np.float32))
@@ -535,8 +585,10 @@ def compose_lyric_parody_edl(
         if fi_e > i1:
             voc_mask[i1:fi_e] = np.minimum(voc_mask[i1:fi_e], np.linspace(0.0, 1.0, fi_e - i1, dtype=np.float32))
 
-    # Mix MR (100%) + original vocals where kept (88%) so original singer & meme blend seamlessly!
-    comp = bk + (vc * 0.88) * voc_mask[:, None]
+    if use_orig_xfade:
+        comp = vc * voc_mask[:, None] + bk * (1.0 - voc_mask[:, None])
+    else:
+        comp = bk + (vc * 0.88) * voc_mask[:, None]
     pk = float(np.max(np.abs(comp)) + 1e-9)
     if pk > 0.94:
         comp = comp * (0.94 / pk)
@@ -545,63 +597,40 @@ def compose_lyric_parody_edl(
     del bk, vc, comp
     gc.collect()
 
-    # 2) Build full-screen JFF lead events (ZERO truncated phrases, snapped tightly to original sung slot!)
+    # 2) Build full-screen JFF lead events with exact octave-folded melody targeting + karaoke setup captions
     lead_events: list[TimelineEvent] = []
     captions: list[Caption] = []
-    sorted_assigns = sorted(
-        [a for a in script.assignments if a.slot_id in slot_by_id],
-        key=lambda a: slot_by_id[a.slot_id].start_ms,
-    )
-
-    last_end_ms = 0
-    ev_i = 0
-    for idx_a, a in enumerate(sorted_assigns):
+    planned_slot_ids = {sl.slot_id for _, sl, _, _, _ in planned_events}
+    for a in sorted_assigns:
         sl = slot_by_id[a.slot_id]
-        if a.action == "keep_original":
-            if sl.text and not sl.text.startswith("("):
-                captions.append(Caption(start_ms=sl.start_ms, end_ms=sl.end_ms, text=f"♪ {sl.text}", style="karaoke"))
-            continue
+        if a.slot_id not in planned_slot_ids and sl.text and not sl.text.startswith("("):
+            captions.append(Caption(start_ms=sl.start_ms, end_ms=sl.end_ms, text=f"♪ {sl.text}", style="karaoke"))
 
-        cp = cp_by_id.get(a.catchphrase_id or "")
-        if cp is None:
-            continue
-        # P-Center Beat Alignment: shift start earlier by clip's vowel attack offset so stressed vowel hits DEAD-ON the beat!
-        src_obj = next((s for s in sources if s.id == cp.source_id), None)
-        p_off = detect_p_center_offset_ms(src_obj.audio_path, cp.clip_start_ms, cp.clip_end_ms) if src_obj else 0
-        raw_t0 = sl.start_ms
-        if song_map.beats_ms:
-            nb = min(song_map.beats_ms, key=lambda b: abs(b - raw_t0))
-            if abs(nb - raw_t0) <= 180:
-                raw_t0 = nb
-        t0 = max(last_end_ms + 25, max(0, raw_t0 - p_off))
-        next_starts = [slot_by_id[na.slot_id].start_ms for na in sorted_assigns[idx_a + 1 :] if na.slot_id in slot_by_id]
-        next_bound = (min(next_starts) - 25) if next_starts else (song_map.duration_ms - 20)
-        desired_end = max(sl.end_ms, t0 + cp.duration_ms + 35)
-        if next_bound - t0 + 25 < cp.duration_ms:
-            if idx_a + 1 < len(sorted_assigns) and sorted_assigns[idx_a + 1].action == "substitute":
-                next_bound = min(song_map.duration_ms - 20, desired_end)
-            else:
-                continue
-        t1 = min(song_map.duration_ms - 20, next_bound, desired_end)
-        if t1 <= t0 + 200:
-            continue
-        # Gentle chord-matched target MIDI if preserve_contour; follow_guide uses guide_vocals.wav F0 directly!
+    for ev_i, (a, sl, cp, t0, t1) in enumerate(planned_events, start=1):
         tgt_midi = None
+        shift_st = 0.0
         pm = a.pitch_mode
         if pm == "preserve_contour" and cp.f0_hz >= 85.0:
             nat_m = float(hz_to_midi(cp.f0_hz))
-            if song_map.scale_pitch_classes:
+            folded = min([sl.median_midi - 24, sl.median_midi - 12, sl.median_midi, sl.median_midi + 12], key=lambda m: abs(m - nat_m))
+            if 0.30 <= abs(folded - nat_m) <= 2.6:
+                tgt_midi = folded
+            elif song_map.scale_pitch_classes:
                 cand, dist = nearest_in_key_midi(nat_m, song_map.scale_pitch_classes, prefer_top_n=4)
-                if 0.30 <= dist <= 2.8:
+                if 0.30 <= dist <= 2.6:
                     tgt_midi = cand
                 else:
                     pm = "none"
             else:
                 pm = "none"
+            if tgt_midi is not None:
+                # render.py treats pitch_shift_st as the total shift from source_f0_hz; leaving 0.0 cancels target_midi
+                shift_st = round(tgt_midi - nat_m, 2)
+        elif pm == "preserve_contour":
+            pm = "none"  # unvoiced shout: no reliable F0 to retune
         elif pm == "follow_guide":
             tgt_midi = sl.median_midi
 
-        ev_i += 1
         label = a.caption_override or cp.text
         lead_events.append(TimelineEvent(
             id=f"lyr_{ev_i:03d}",
@@ -614,15 +643,14 @@ def compose_lyric_parody_edl(
             text=label,
             source_f0_hz=cp.f0_hz,
             target_midi=tgt_midi,
+            pitch_shift_st=shift_st,
             pitch_mode=pm,
             fit_duration=True,
-            gain_db=1.8,
+            gain_db=2.2,
             pan=0.0,
-            visual_fx=VisualFX(flip_h=(ev_i % 2 == 0), zoom_punch=1.07),
+            visual_fx=VisualFX(flip_h=(ev_i % 2 == 0), zoom_punch=1.08),
         ))
         captions.append(Caption(start_ms=t0, end_ms=t1, text=label, style="impact_pop"))
-        last_end_ms = t1
-
     edl = EDL(
         mode="dialogue_musical",
         bpm=song_map.bpm,

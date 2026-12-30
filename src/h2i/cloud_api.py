@@ -438,3 +438,109 @@ def call_sota_director_json(
         return json.loads(m.group(0))
     except Exception:
         return None
+
+def refine_edl_with_opus(
+    edl_events: list[dict[str, Any]],
+    backing_gain_db: float,
+    bpm: float,
+    key_label: str,
+    dsp_summary: dict[str, Any],
+    critic_verdict: str,
+    timestamped_issues: list[str],
+) -> list[dict[str, Any]]:
+    """Claude Opus 5.6 Closed-Loop Surgical Refiner: converts Gemini 4 Neon audio critique + DSP into exact EDL patches."""
+    prompt = (
+        "You are an elite viral music-video remix audio engineer (JFF / 제프프 caliber).\n"
+        "Our native-audio listener (Gemini 4 Neon) just audited the latest render. Produce SURGICAL EDL patches to fix EVERY issue.\n"
+        f"Track: BPM={bpm}, Key={key_label}, current backing_gain_db={backing_gain_db}\n"
+        f"DSP Telemetry: {json.dumps(dsp_summary, ensure_ascii=False)}\n"
+        f"Audio Critic Verdict: {critic_verdict}\n"
+        f"Timestamped Issues:\n{json.dumps(timestamped_issues, ensure_ascii=False)}\n"
+        f"Current Lead EDL Events:\n{json.dumps(edl_events[:24], ensure_ascii=False)}\n"
+        "SURGICAL ENGINEERING RULES:\n"
+        "- If a clip sounds unnatural/metallic/over-shifted -> set pitch_mode='none' or clamp pitch_shift_st within [-2.0, +2.0] and pitch_mode='preserve_contour'.\n"
+        "- If a clip is too quiet or buried -> raise gain_db (+1.5 to +3.5 dB, max 4.5 dB) or lower backing_gain_db.\n"
+        "- If a clip is ahead/behind the beat -> shift timeline_start_ms & timeline_end_ms together by +/-30..140ms (keep duration >= clip_end_ms - clip_start_ms so ZERO words are truncated!).\n"
+        "- If a clip cuts off abruptly -> extend timeline_end_ms (without overlapping the next event's timeline_start_ms).\n"
+        "- Return ONLY valid JSON: {\"patches\": [{\"op\": \"update_event\", \"event_id\": \"...\", \"fields\": {...}}, {\"op\": \"set_backing\", \"gain_db\": -2.0}]}"
+    )
+    js = call_sota_director_json(prompt, prefer_model=None, max_tokens=1800)
+    if not js or not isinstance(js.get("patches"), list):
+        return []
+    return [p for p in js["patches"] if isinstance(p, dict)]
+
+
+def align_clean_instrumental_with_song(
+    original_song_wav: Path,
+    instrumental_path: Path,
+    out_aligned_mr: Path,
+    search_start_s: float = 0.0,
+    search_radius_s: float = 4.0,
+    sr: int = 44100,
+) -> tuple[Path, float]:
+    """Zero-ML studio MR sync: locate `original_song_wav` (a slice starting at `search_start_s`) inside a clean instrumental.
+
+    Uses low-passed bass waveform cross-correlation (bass is identical in the original master and its MR) within
+    ±`search_radius_s` of `search_start_s`. A wide window or onset envelopes lock onto a repeated bar instead.
+    Returns (aligned_mr_wav_path, detected_offset_seconds).
+    """
+    import numpy as np
+    import soundfile as sf
+    from scipy.signal import butter, correlate, sosfilt
+
+    tmp_inst = out_aligned_mr.with_suffix(".full_inst.wav")
+    subprocess.run(
+        ["ffmpeg", "-threads", "2", "-y", "-i", str(instrumental_path.resolve()), "-ar", str(sr), "-ac", "2", str(tmp_inst)],
+        check=True, capture_output=True,
+    )
+    try:
+        y_o, _ = sf.read(str(original_song_wav), dtype="float32", always_2d=True)
+        y_i, _ = sf.read(str(tmp_inst), dtype="float32", always_2d=True)
+        sos_lp = butter(4, 200.0, btype="lowpass", fs=sr, output="sos")
+        dec = 4
+        bo = sosfilt(sos_lp, y_o.mean(axis=1))[::dec]
+        w0 = max(0, int((search_start_s - search_radius_s) * sr))
+        w1 = min(len(y_i), int((search_start_s + search_radius_s) * sr) + len(y_o))
+        bi = sosfilt(sos_lp, y_i[w0:w1].mean(axis=1))[::dec]
+        if len(bi) >= len(bo):
+            coarse = w0 + int(np.argmax(correlate(bi, bo, mode="valid", method="fft"))) * dec
+            # Refine to the exact sample within ±dec on the full-rate bass
+            bo_full = sosfilt(sos_lp, y_o.mean(axis=1))
+            f0_ = max(0, coarse - dec)
+            bi_full = sosfilt(sos_lp, y_i[f0_ : coarse + dec + len(y_o)].mean(axis=1))
+            fine_s = f0_ + int(np.argmax(correlate(bi_full, bo_full, mode="valid", method="fft"))) if len(bi_full) >= len(bo_full) else coarse
+        else:
+            fine_s = int(search_start_s * sr)
+
+        aligned = np.zeros_like(y_o)
+        avail = min(len(y_o), max(0, len(y_i) - fine_s))
+        if avail > 0:
+            aligned[:avail] = y_i[fine_s : fine_s + avail]
+        sf.write(str(out_aligned_mr), aligned, sr, subtype="PCM_16")
+        return out_aligned_mr, round(fine_s / float(sr), 3)
+    finally:
+        tmp_inst.unlink(missing_ok=True)
+
+
+def estimate_vocals_from_instrumental(original_song_wav: Path, aligned_mr_wav: Path, out_vocals_wav: Path) -> Path:
+    """Zero-ML vocal estimate: spectral mask removing the sample-aligned MR from the original mix.
+
+    Not release-quality isolation, but sufficient for melody F0 per lyric slot (the full mix's F0 is dominated by
+    bass/synths). Per-frequency MR gain is matched by median magnitude to absorb mastering differences.
+    """
+    import librosa
+    import numpy as np
+    import soundfile as sf
+
+    y_o, sr = sf.read(str(original_song_wav), dtype="float32", always_2d=True)
+    y_m, _ = sf.read(str(aligned_mr_wav), dtype="float32", always_2d=True)
+    n = min(len(y_o), len(y_m))
+    mix = y_o[:n].mean(axis=1)
+    X = librosa.stft(mix, n_fft=2048, hop_length=512)
+    A = np.abs(X)
+    B = np.abs(librosa.stft(y_m[:n].mean(axis=1), n_fft=2048, hop_length=512))
+    g = np.clip(np.median(A, axis=1, keepdims=True) / (np.median(B, axis=1, keepdims=True) + 1e-9), 0.3, 3.0)
+    mask = np.clip((A - g * B) / (A + 1e-9), 0.0, 1.0)
+    vocals = librosa.istft(X * mask, hop_length=512, length=n)
+    sf.write(str(out_vocals_wav), vocals.astype(np.float32), sr, subtype="PCM_16")
+    return out_vocals_wav

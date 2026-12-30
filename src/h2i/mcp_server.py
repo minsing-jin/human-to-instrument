@@ -257,6 +257,7 @@ def build_lyric_parody_remix(
     source_paths: list[str],
     song_path: str,
     out_dir: str,
+    instrumental_path: str | None = None,
     start_s: float = 0.0,
     duration_s: float = 20.0,
     language: str = "ko",
@@ -274,7 +275,7 @@ def build_lyric_parody_remix(
     odir.mkdir(parents=True, exist_ok=True)
     bank = analyze_sources([Path(p) for p in source_paths], odir / "bank", enable_stt=True, extract_thumbs=False, isolate_vocals=False)
     fit = assess_source_fit(bank, has_vocal_song=True)
-    smap = extract_song_lyric_slots(Path(song_path), odir / "song", start_s=start_s, duration_s=duration_s, language=language)
+    smap = extract_song_lyric_slots(Path(song_path), odir / "song", start_s=start_s, duration_s=duration_s, language=language, instrumental_path=Path(instrumental_path) if instrumental_path else None)
     catalog = build_catchphrase_catalog(bank)
     script = direct_lyric_parody(smap, catalog, user_intent=user_intent, use_llm=True)
     edl = compose_lyric_parody_edl(smap, bank.sources, catalog, script, odir, aspect_ratio=aspect_ratio)

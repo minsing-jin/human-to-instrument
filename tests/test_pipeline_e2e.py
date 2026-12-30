@@ -190,6 +190,12 @@ def test_lyric_director_fit_check_and_composite_backing(tmp_path: Path) -> None:
     edl = compose_lyric_parody_edl(smap, bank.sources, cps, script, tmp_path / "out")
     assert Path(edl.backing_track.path).exists()
     assert len(edl.tracks[0].events) >= 2
+    # render.py treats pitch_shift_st as the total shift from source_f0_hz; a 0.0 there silently cancels target_midi
+    from h2i.presets import hz_to_midi
+    tuned = [ev for ev in edl.tracks[0].events if ev.target_midi is not None]
+    assert tuned
+    for ev in tuned:
+        assert abs(ev.pitch_shift_st - (ev.target_midi - hz_to_midi(ev.source_f0_hz))) < 0.02
     p_off = detect_p_center_offset_ms(bank.sources[0].audio_path, 400, 950)
     assert 0 <= p_off <= 160
 

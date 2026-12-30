@@ -44,7 +44,7 @@ def find_silence_bounded_phrase(
 
     Given an approximate speech window, scans outward up to `max_expand_ms` until vocal RMS
     cleanly drops into silence (<16% of phrase RMS for >=40ms), then adds `tail_pad_ms` breath tail.
-    Returns (clean_start_ms, clean_end_ms, median_f0_hz).
+    Returns (clean_start_ms, clean_end_ms, median_f0_hz); median_f0_hz is 0.0 when the phrase is unvoiced (shout/whisper/noise).
     """
     import soundfile as sf
     import pyworld as pw
@@ -57,7 +57,7 @@ def find_silence_bounded_phrase(
     s1 = min(len(y), int(approx_end_ms * sr / 1000))
     core = y[s0:s1]
     if len(core) < int(sr * 0.05):
-        return max(0, approx_start_ms), min(total_ms, approx_end_ms), 180.0
+        return max(0, approx_start_ms), min(total_ms, approx_end_ms), 0.0
 
     hop = max(128, int(sr * 0.010))
     core_rms = float(np.sqrt(np.mean(core ** 2) + 1e-12))
@@ -91,12 +91,12 @@ def find_silence_bounded_phrase(
         clean_e = min(total_ms, clean_s + max(180, approx_end_ms - approx_start_ms))
 
     sub = y[int(clean_s * sr / 1000) : int(clean_e * sr / 1000)].astype(np.float64)
-    med_f0 = 180.0
+    med_f0 = 0.0
     if len(sub) >= int(sr * 0.06):
         f0, t = pw.dio(sub, sr, f0_floor=75.0, f0_ceil=650.0, frame_period=5.0)
         f0 = pw.stonemask(sub, f0, t, sr)
         v = f0[f0 > 0]
-        if len(v) >= 4:
+        if len(v) >= 4 and len(v) >= 0.12 * len(f0):
             med_f0 = float(np.median(v))
     return clean_s, clean_e, round(med_f0, 1)
 

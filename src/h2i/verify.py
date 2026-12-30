@@ -651,6 +651,60 @@ def render_and_verify_loop(
                     if safe_fields:
                         patches.append({"op": "update_event", "event_id": cp["event_id"], "fields": safe_fields})
 
+        # Closed-loop Opus 5.6 Surgical Refiner: when Gemini 4 Neon critic rejects, have Claude Opus 5.6
+        # read the full critique + DSP telemetry and synthesize exact non-truncating EDL patches!
+        if report.audio_critic and not report.audio_critic.passed and p_idx < max_passes:
+            try:
+                from h2i.cloud_api import refine_edl_with_opus
+                ev_summary = [
+                    {
+                        "id": ev.id, "text": ev.text,
+                        "timeline_start_ms": ev.timeline_start_ms, "timeline_end_ms": ev.timeline_end_ms,
+                        "clip_start_ms": ev.clip_start_ms, "clip_end_ms": ev.clip_end_ms,
+                        "target_midi": ev.target_midi, "pitch_mode": ev.pitch_mode,
+                        "pitch_shift_st": ev.pitch_shift_st, "gain_db": ev.gain_db,
+                    }
+                    for ev in (cur_edl.tracks[0].events if cur_edl.tracks else [])
+                ]
+                dsp_sum = {
+                    "beat_ms": report.beat_median_err_ms,
+                    "backing_beat_ms": report.backing_beat_median_err_ms,
+                    "pitch_cents": report.pitch_median_err_cents,
+                    "harmony": report.harmonic_consonance,
+                    "snr_db": report.vocal_to_backing_snr_db,
+                    "truncated": report.truncated_phrase_count,
+                }
+                opus_patches = refine_edl_with_opus(
+                    ev_summary, cur_edl.backing_track.gain_db, cur_edl.bpm, cur_edl.key,
+                    dsp_sum, report.audio_critic.verdict, report.audio_critic.timestamped_issues,
+                )
+                for op_p in opus_patches[:10]:
+                    op = op_p.get("op")
+                    if op == "set_backing" and "gain_db" in op_p:
+                        patches.append({"op": "set_backing", "gain_db": float(np.clip(float(op_p["gain_db"]), -10.0, 4.0))})
+                    elif op == "update_event" and op_p.get("event_id") in ev_lookup and isinstance(op_p.get("fields"), dict):
+                        ev_cur = ev_lookup[op_p["event_id"]]
+                        sf_map = {}
+                        for k, v in op_p["fields"].items():
+                            if k == "pitch_mode" and v in ("follow_guide", "flatten_and_shift", "preserve_contour", "none"):
+                                sf_map[k] = v
+                            elif k == "pitch_shift_st":
+                                sf_map[k] = float(np.clip(float(v), -3.0, 3.0))
+                            elif k == "gain_db":
+                                sf_map[k] = float(np.clip(float(v), -4.0, 5.0))
+                            elif k in ("timeline_start_ms", "timeline_end_ms", "clip_start_ms", "clip_end_ms"):
+                                sf_map[k] = max(0, int(v))
+                        # Enforce non-truncation invariant on Opus patches too
+                        ns = sf_map.get("timeline_start_ms", ev_cur.timeline_start_ms)
+                        ne = sf_map.get("timeline_end_ms", ev_cur.timeline_end_ms)
+                        cd = sf_map.get("clip_end_ms", ev_cur.clip_end_ms) - sf_map.get("clip_start_ms", ev_cur.clip_start_ms)
+                        if ne - ns < cd:
+                            sf_map["timeline_end_ms"] = min(cur_edl.duration_ms - 10, ns + cd + 30)
+                        if sf_map:
+                            patches.append({"op": "update_event", "event_id": op_p["event_id"], "fields": sf_map})
+            except Exception:
+                pass
+
         # If naturalness < 7 and critic gave no mode patch, relax harsh flatten_and_shift -> preserve_contour
         if report.audio_critic and report.audio_critic.naturalness_score < 7 and not any(
             p.get("fields", {}).get("pitch_mode") for p in patches
