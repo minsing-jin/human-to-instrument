@@ -29,42 +29,110 @@ import requests
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 
 
-def _strip_omp_model_id(raw: str) -> str:
-    """Convert omp role spec like 'openrouter/anthropic/claude-opus-5.6:high' -> 'anthropic/claude-opus-5.6'."""
-    s = raw.strip().strip('"').strip("'")
-    if s.startswith("openrouter/"):
-        s = s[len("openrouter/"):]
-    elif s.startswith("opengateway/"):
-        s = s[len("opengateway/"):]
-    if ":" in s:
-        s = s.split(":", 1)[0]
-    return s
+def _load_yaml(path: Path) -> dict[str, Any]:
+    import yaml
 
-
-def resolve_omp_model_roles() -> dict[str, str]:
-    """Read user's global ~/.omp/agent/config.yml modelRoles so h2i uses the exact same SOTA models as omp."""
-    defaults = {
-        "director": os.environ.get("H2I_DIRECTOR_MODEL") or "anthropic/claude-opus-5.6",
-        "audio": os.environ.get("H2I_AUDIO_MODEL") or "google/gemini-4-neon",
-    }
-    cfg_path = Path.home() / ".omp" / "agent" / "config.yml"
-    if not cfg_path.exists():
-        return defaults
+    if not path.exists():
+        return {}
     try:
-        txt = cfg_path.read_text(encoding="utf-8")
-        m_def = re.search(r'^\s*default:\s*([^\n#]+)', txt, flags=re.M)
-        m_vis = re.search(r'^\s*vision:\s*([^\n#]+)', txt, flags=re.M)
-        if not os.environ.get("H2I_DIRECTOR_MODEL") and m_def:
-            cand = _strip_omp_model_id(m_def.group(1))
-            if "/" in cand:
-                defaults["director"] = cand
-        if not os.environ.get("H2I_AUDIO_MODEL") and m_vis:
-            cand = _strip_omp_model_id(m_vis.group(1))
-            if "/" in cand:
-                defaults["audio"] = cand
+        return yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     except Exception:
-        pass
-    return defaults
+        return {}
+
+
+def resolve_llm_route(role: str = "director") -> dict[str, str] | None:
+    """Resolve an OpenAI-compatible endpoint for `role` from the user's omp config.
+
+    role "director" -> modelRoles.default, "vision" -> modelRoles.vision (both e.g. `myproxy/devin/claude-opus-5-5:high`).
+    The provider prefix is looked up in ~/.omp/agent/models.yml (baseUrl + apiKey; apiKey may name an env var).
+    `H2I_DIRECTOR_MODEL` / `H2I_VISION_MODEL` override the role spec with the same `provider/model` syntax.
+    """
+    omp_dir = Path.home() / ".omp" / "agent"
+    env_key = {"director": "H2I_DIRECTOR_MODEL", "vision": "H2I_VISION_MODEL"}[role]
+    spec = os.environ.get(env_key)
+    if not spec:
+        roles = _load_yaml(omp_dir / "config.yml").get("modelRoles") or {}
+        spec = roles.get("default" if role == "director" else "vision")
+    if not spec:
+        return None
+    spec = str(spec).split(":", 1)[0]
+    provider, _, model = spec.partition("/")
+    prov = (_load_yaml(omp_dir / "models.yml").get("providers") or {}).get(provider)
+    if not prov or not model:
+        return None
+    key = str(prov.get("apiKey", ""))
+    key = os.environ.get(key, key)
+    return {"url": str(prov["baseUrl"]).rstrip("/") + "/chat/completions", "key": key, "model": model}
+
+
+def call_llm_json(content: Any, role: str = "director", max_tokens: int = 2000, timeout: int = 120) -> dict[str, Any] | None:
+    """Send one user message (text or OpenAI content parts) to the omp-routed model and parse the first JSON object."""
+    route = resolve_llm_route(role)
+    if route is None:
+        return None
+    try:
+        r = requests.post(
+            route["url"],
+            headers={"Authorization": f"Bearer {route['key']}", "Content-Type": "application/json"},
+            json={"model": route["model"], "messages": [{"role": "user", "content": content}], "temperature": 0.3, "max_tokens": max_tokens},
+            timeout=timeout,
+        )
+        if r.status_code != 200:
+            return None
+        raw = r.json()["choices"][0]["message"].get("content") or ""
+        m = re.search(r"\{.*\}", raw, re.DOTALL)
+        return json.loads(m.group(0)) if m else None
+    except Exception:
+        return None
+
+
+def locate_speaker_crop(
+    video_path: str | Path, t_ms: int, src_w: int, src_h: int, panel_aspect: float = 9 / 16,
+) -> tuple[float, float, float, float] | None:
+    """Find the talking person's face in one frame (omp vision role) and return a panel-shaped crop around it.
+
+    Returns normalized (x, y, w, h) for VisualFX.crop, sized ~3.2x the face height (head + shoulders), or None
+    when no face is visible or the face already fills the frame.
+    """
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="h2i_face_") as td:
+        jpg = Path(td) / "f.jpg"
+        subprocess.run(
+            ["ffmpeg", "-y", "-ss", f"{t_ms / 1000:.3f}", "-i", str(video_path), "-vframes", "1", "-vf", "scale=640:-2", "-q:v", "4", str(jpg)],
+            capture_output=True,
+        )
+        if not jpg.exists():
+            return None
+        b64 = base64.b64encode(jpg.read_bytes()).decode("ascii")
+    js = call_llm_json([
+        {"type": "text", "text": (
+            "Locate the face of the main real person (the speaker, e.g. a streamer facecam or interviewee) in this video frame. "
+            "Ignore game characters, crowds, logos and text. Return ONLY JSON "
+            '{"face": [x, y, w, h]} with values normalized 0..1 of the full frame, or {"face": null} if no real face is visible.'
+        )},
+        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+    ], role="vision", max_tokens=200, timeout=60)
+    face = (js or {}).get("face")
+    if not (isinstance(face, list) and len(face) == 4):
+        return None
+    try:
+        fx, fy, fw, fh = (float(v) for v in face)
+    except (TypeError, ValueError):
+        return None
+    if fw <= 0 or fh <= 0 or fh >= 0.45:
+        return None  # no face, or already a close-up
+    # Work in pixels so the crop has the panel's aspect ratio
+    ch_px = min(src_h, fh * src_h * 3.2)
+    cw_px = min(src_w, ch_px * panel_aspect)
+    ch_px = cw_px / panel_aspect
+    cx_px = (fx + fw / 2) * src_w - cw_px / 2
+    cy_px = (fy + fh / 2) * src_h - ch_px * 0.42  # face slightly above centre
+    cx_px = min(max(0.0, cx_px), src_w - cw_px)
+    cy_px = min(max(0.0, cy_px), src_h - ch_px)
+    return (round(cx_px / src_w, 4), round(cy_px / src_h, 4), round(cw_px / src_w, 4), round(ch_px / src_h, 4))
+
+
 def _encode_audio_mp3_b64(audio_path: Path, max_seconds: float | None = 35.0) -> str:
     """Convert any WAV/MP4/M4A cleanly into a compact 96kbps MP3 base64 string for native-audio cloud APIs."""
     tmp_mp3 = audio_path.with_suffix(".cloud.mp3")
@@ -393,51 +461,11 @@ def separate_stems_cloud(
 
 
 # ==============================================================================
-# 3. SOTA CREATIVE EDITING DIRECTOR & MULTIMODAL AUDIO CRITIC
+# 3. CREATIVE EDITING DIRECTOR (omp-routed, e.g. myproxy/devin/claude-opus-5-5)
 # ==============================================================================
-def call_sota_director_json(
-    prompt: str,
-    audio_path: Path | None = None,
-    prefer_model: str | None = None,
-    max_tokens: int = 2000,
-) -> dict[str, Any] | None:
-    """Call SOTA creative editing LLM synced to user's omp modelRoles (Claude Opus 5.6 text / Gemini 4 Neon audio)."""
-    api_key = os.environ.get("OPENROUTER_API_KEY")
-    if not api_key:
-        return None
-    roles = resolve_omp_model_roles()
-    use_model = roles["audio"] if audio_path is not None else (prefer_model or roles["director"])
-    content: Any = prompt
-    if audio_path is not None and audio_path.exists():
-        b64 = _encode_audio_mp3_b64(audio_path, max_seconds=30.0)
-        content = [
-            {"type": "text", "text": prompt},
-            {"type": "input_audio", "input_audio": {"data": b64, "format": "mp3"}},
-        ]
-    payload: dict[str, Any] = {
-        "model": use_model,
-        "messages": [{"role": "user", "content": content}],
-        "temperature": 0.3,
-        "max_tokens": max_tokens,
-    }
-    if "gemini-4-neon" in use_model:
-        payload["reasoning"] = {"effort": "low"}
-    try:
-        r = requests.post(
-            OPENROUTER_URL,
-            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-            json=payload,
-            timeout=60,
-        )
-        if r.status_code != 200:
-            return None
-        raw = r.json()["choices"][0]["message"].get("content") or ""
-        m = re.search(r"\{.*\}", raw, re.DOTALL)
-        if not m:
-            return None
-        return json.loads(m.group(0))
-    except Exception:
-        return None
+def call_sota_director_json(prompt: str, max_tokens: int = 2000) -> dict[str, Any] | None:
+    """Text-only creative director call on the user's omp default model."""
+    return call_llm_json(prompt, role="director", max_tokens=max_tokens)
 
 def refine_edl_with_opus(
     edl_events: list[dict[str, Any]],
@@ -464,7 +492,7 @@ def refine_edl_with_opus(
         "- If a clip cuts off abruptly -> extend timeline_end_ms (without overlapping the next event's timeline_start_ms).\n"
         "- Return ONLY valid JSON: {\"patches\": [{\"op\": \"update_event\", \"event_id\": \"...\", \"fields\": {...}}, {\"op\": \"set_backing\", \"gain_db\": -2.0}]}"
     )
-    js = call_sota_director_json(prompt, prefer_model=None, max_tokens=1800)
+    js = call_sota_director_json(prompt, max_tokens=1800)
     if not js or not isinstance(js.get("patches"), list):
         return []
     return [p for p in js["patches"] if isinstance(p, dict)]

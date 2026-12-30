@@ -189,6 +189,26 @@ def _pitch_tune_rubberband_r3(
         return None
 
 
+def _rubberband_shift_stretch(raw: np.ndarray, shift_st: float, time_ratio: float, sr: int = SR) -> np.ndarray | None:
+    """Plain Rubber Band R3 formant-preserving pitch shift + time stretch (no F0 analysis)."""
+    rb = _RUBBERBAND_BIN or shutil.which("rubberband")
+    if not rb or len(raw) < int(sr * 0.03):
+        return None
+    if abs(shift_st) < 0.05 and abs(time_ratio - 1.0) < 0.02:
+        return raw
+    with tempfile.TemporaryDirectory(prefix="h2i_rb_") as td:
+        in_wav, out_wav = Path(td) / "in.wav", Path(td) / "out.wav"
+        sf.write(str(in_wav), raw.astype(np.float32), sr, subtype="PCM_16")
+        proc = subprocess.run(
+            [rb, "-q", "-3", "--formant", "-t", f"{time_ratio:.4f}", "-p", f"{shift_st:.3f}", str(in_wav), str(out_wav)],
+            capture_output=True,
+        )
+        if proc.returncode != 0 or not out_wav.exists():
+            return None
+        out_y, _ = sf.read(str(out_wav), dtype="float32", always_2d=False)
+        return (out_y.mean(axis=1) if out_y.ndim > 1 else out_y).astype(np.float32)
+
+
 def _pitch_tune_td_psola(
     raw: np.ndarray,
     target_hz: float | None,
@@ -322,7 +342,14 @@ def _synth_event_audio(
     if ev.pitch_mode == "follow_guide" and guide_audio is not None:
         guide_curve = _extract_guide_f0_curve(guide_audio, ev.timeline_start_ms, ev.timeline_end_ms, SR)
 
-    if ev.pitch_mode != "none" and (guide_curve is not None or ev.target_midi is not None or abs(ev.pitch_shift_st) > 0.05):
+    if ev.sung_note:
+        # Composer already measured this syllable: pitch_shift_st is the exact shift onto the melody note
+        ratio = float(np.clip(target_len / max(1, len(raw)), 0.45, 2.2))
+        st = ev.pitch_shift_st if ev.pitch_mode != "none" else 0.0
+        tuned = _rubberband_shift_stretch(raw, st, ratio)
+        if tuned is not None:
+            processed = tuned
+    elif ev.pitch_mode != "none" and (guide_curve is not None or ev.target_midi is not None or abs(ev.pitch_shift_st) > 0.05):
         target_hz: float | None = None
         if ev.target_midi is not None:
             target_hz = midi_to_hz(ev.target_midi)
@@ -468,6 +495,8 @@ def render_audio_mix(edl: EDL, out_dir: Path) -> tuple[Path, Path, Path]:
         is_lead = (tr.id == primary_lead_id)
         mix_role = "lead" if is_lead else ("bass" if tr.role == "bass" else ("percussion" if tr.role == "percussion" else "harmony"))
         for ev in tr.events:
+            if not ev.audio:
+                continue
             src_y = src_cache.get(ev.source_id)
             if src_y is None:
                 continue
@@ -632,7 +661,13 @@ def _render_panel_video(edl: EDL, track_idx: int, out_mp4: Path, panel_w: int, p
         target_dur_s = dur_ms / 1000.0
         pts_factor = np.clip(target_dur_s / clip_dur_s, 0.35, 3.0)
 
-        src_ar = src.width / max(1, src.height)
+        crop_f = ""
+        src_w, src_h = src.width, src.height
+        if ev.visual_fx.crop is not None:
+            cx, cy, cw, ch = ev.visual_fx.crop
+            crop_f = f"crop=iw*{cw:.4f}:ih*{ch:.4f}:iw*{cx:.4f}:ih*{cy:.4f},"
+            src_w, src_h = src.width * cw, src.height * ch
+        src_ar = src_w / max(1, src_h)
         panel_ar = panel_w / max(1, panel_h)
         need_letterbox = (src_ar / max(0.01, panel_ar)) > 1.45
 
@@ -643,7 +678,7 @@ def _render_panel_video(edl: EDL, track_idx: int, out_mp4: Path, panel_w: int, p
             zh = int(panel_h * ev.visual_fx.zoom_punch) // 2 * 2
             fg_w = int(panel_w * min(1.06, ev.visual_fx.zoom_punch)) // 2 * 2
             fc = (
-                f"[0:v]setpts={pts_factor:.4f}*PTS{flip_f}{rev_f},fps=30,split=2[bg][fg];"
+                f"[0:v]{crop_f}setpts={pts_factor:.4f}*PTS{flip_f}{rev_f},fps=30,split=2[bg][fg];"
                 f"[bg]scale={zw}:{zh}:force_original_aspect_ratio=increase,crop={panel_w}:{panel_h},boxblur=18:2[bgb];"
                 f"[fg]scale={fg_w}:-2:force_original_aspect_ratio=decrease[fgs];"
                 f"[bgb][fgs]overlay=(W-w)/2:(H-h)/2:shortest=1[v]"
@@ -660,7 +695,7 @@ def _render_panel_video(edl: EDL, track_idx: int, out_mp4: Path, panel_w: int, p
             ], check=True, capture_output=True)
         else:
             vf_parts = [
-                f"setpts={pts_factor:.4f}*PTS",
+                f"{crop_f}setpts={pts_factor:.4f}*PTS",
                 f"scale={int(panel_w * ev.visual_fx.zoom_punch)}:{int(panel_h * ev.visual_fx.zoom_punch)}:force_original_aspect_ratio=increase",
                 f"crop={panel_w}:{panel_h}",
             ]

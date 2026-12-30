@@ -150,97 +150,87 @@ def _extract_backing_subbeats_ms(bk_y: np.ndarray, expected_bpm: float) -> tuple
     return beats, subbeats
 
 
-def critique_audio_with_gemini(
+def _critic_measurements(mix_wav: Path, edl: EDL) -> list[dict]:
+    """Per lead event: what a listener would hear, measured (sung pitch vs target, loudness, voicing)."""
+    y, _ = sf.read(str(mix_wav), dtype="float32", always_2d=True)
+    mono = y.mean(axis=1)
+    out: list[dict] = []
+    lead = next((t for t in edl.tracks if t.role in ("melody", "phrase")), None)
+    for ev in (lead.events if lead else []):
+        if not ev.audio:
+            continue
+        seg = mono[int(ev.timeline_start_ms * SR / 1000): int(ev.timeline_end_ms * SR / 1000)].astype(np.float64)
+        row = {"event_id": ev.id, "t": f"{ev.timeline_start_ms / 1000:.2f}-{ev.timeline_end_ms / 1000:.2f}s", "text": ev.text,
+               "target_midi": ev.target_midi, "shift_st": ev.pitch_shift_st}
+        if len(seg) >= int(SR * 0.04):
+            row["rms_db"] = round(float(20 * np.log10(np.sqrt(np.mean(seg ** 2)) + 1e-9)), 1)
+            f0, _t = pw.harvest(seg, SR, f0_floor=75.0, f0_ceil=1000.0, frame_period=10.0)
+            v = f0[f0 > 0]
+            row["voiced_pct"] = round(100.0 * len(v) / max(1, len(f0)))
+            if len(v) >= 4:
+                row["heard_midi"] = round(float(hz_to_midi(float(np.median(v)))), 1)
+        out.append(row)
+    return out
+
+
+def critique_render(
     mix_wav: Path,
+    edl: EDL,
+    diag_audio_png: Path | None,
+    storyboard_png: Path | None,
     song_context: str = "",
-    edl_summary: list[dict] | None = None,
-    model: str = "google/gemini-4-neon",
 ) -> AudioCriticResult | None:
-    """Stage 2 SOTA Native-Audio Listening Critic + Structured Patch Generator via OpenRouter Gemini 4 Neon."""
-    api_key = os.environ.get("OPENROUTER_API_KEY")
-    if not api_key:
-        return None
-    try:
-        import requests
-    except Exception:
-        return None
+    """Stage 2 critic on the omp vision role (e.g. myproxy/devin/gemini-3-8-flash).
 
-    mp3_path = mix_wav.with_suffix(".critic.mp3")
-    subprocess.run(
-        ["ffmpeg", "-threads", "2", "-y", "-i", str(mix_wav), "-ac", "1", "-b:a", "128k", str(mp3_path)],
-        check=True, capture_output=True,
-    )
-    b64 = base64.b64encode(mp3_path.read_bytes()).decode("ascii")
-    mp3_path.unlink(missing_ok=True)
-    events_ctx = json.dumps(edl_summary or [], ensure_ascii=False)
+    The omp proxy models accept images but not audio, so the critic "listens" through what Stage 1 measured:
+    the pitch/beat dashboard PNG, the 4x4 storyboard PNG, and per-event heard pitch / loudness from the mix.
+    """
+    from h2i.cloud_api import call_llm_json, resolve_llm_route
+
+    route = resolve_llm_route("vision")
+    if route is None:
+        return None
+    measures = _critic_measurements(mix_wav, edl)
     rubric = (
-        "You are a ruthless professional music producer and viral remix audio critic (JFF / Schmoyoho caliber). "
-        f"Context: {song_context or 'Human-to-instrument music video remix'}.\n"
-        f"Current EDL events (for surgical patching): {events_ctx[:2400]}\n"
-        "LISTEN CAREFULLY to the full audio track. NEVER inflate scores. Penalize heavily if ANY metallic/robotic "
-        "artifacts exist, if words are unintelligible, if timing drifts off the beat, or if pitch clashes with chords.\n"
-        "Return ONLY valid JSON with these exact keys:\n"
-        "{\n"
-        '  "beat_sync_score": <int 1-10>,\n'
-        '  "pitch_match_score": <int 1-10>,\n'
-        '  "voice_clarity_score": <int 1-10: can you clearly hear the original human voice, catchphrases, and words?>,\n'
-        '  "naturalness_score": <int 1-10: 1=metallic/robotic vocoder slop, 10=clean natural human voice>,\n'
-        '  "musical_comedy_score": <int 1-10: catchy, funny, feels like a real edited viral Short?>,\n'
-        '  "verdict": "<1-2 concise honest sentences>",\n'
-        '  "timestamped_issues": ["<e.g. 2.1s-3.5s: clip sounds flat or rushed>", ...],\n'
-        '  "recommended_patches": [\n'
-        '    {"op": "update_event", "event_id": "<id from EDL>", "fields": {"pitch_mode": "preserve_contour", "pitch_shift_st": 1.0, "gain_db": 1.0}},\n'
-        '    {"op": "set_backing", "gain_db": 1.5}\n'
-        "  ]\n"
-        "}"
+        "You are a ruthless producer reviewing a JFF(제프프)-style meme music video: real people's catchphrases are cut into "
+        "syllables and retuned so they SING the original song's melody over its instrumental, with fast beat-synced video cuts.\n"
+        f"Context: {song_context or 'human-to-instrument lyric parody'}\n"
+        "Image 1 = audio dashboard (top: lead waveform + beat grid; bottom: green target MIDI vs measured pitch per note).\n"
+        "Image 2 = 4x4 storyboard of the rendered video (bar.beat | time).\n"
+        f"Per-event measurements from the final mix (heard_midi vs target_midi, loudness, voiced %):\n{json.dumps(measures, ensure_ascii=False)[:6000]}\n"
+        "Judge as if listening: a note sounds sung when heard_midi is within ~0.5 st of target_midi and voiced_pct is high; "
+        "|shift_st| near 3 risks robotic timbre; rms_db far below the others means buried words; visuals must change on beats and show faces.\n"
+        "NEVER inflate scores. Return ONLY JSON:\n"
+        '{"beat_sync_score": <1-10>, "pitch_match_score": <1-10>, "voice_clarity_score": <1-10>, "naturalness_score": <1-10>, '
+        '"musical_comedy_score": <1-10>, "verdict": "<1-2 sentences>", "timestamped_issues": ["<t: issue>"], '
+        '"recommended_patches": [{"op": "update_event", "event_id": "<id>", "fields": {"pitch_shift_st": <float>, "gain_db": <float>}}, '
+        '{"op": "set_backing", "gain_db": <float>}]}'
     )
-
+    content: list[dict] = [{"type": "text", "text": rubric}]
+    for png in (diag_audio_png, storyboard_png):
+        if png is not None and Path(png).exists():
+            b64 = base64.b64encode(Path(png).read_bytes()).decode("ascii")
+            content.append({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}})
+    parsed = call_llm_json(content, role="vision", max_tokens=2200)
+    if not parsed:
+        return None
     try:
-        resp = requests.post(
-            "https://openrouter.ai/api/v1/chat/completions",
-            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-            json={
-                "model": model,
-                "max_tokens": 2200,
-                "reasoning": {"effort": "low"},
-                "messages": [{
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": rubric},
-                        {"type": "input_audio", "input_audio": {"data": b64, "format": "mp3"}},
-                    ],
-                }],
-            },
-            timeout=90,
-        )
-        resp.raise_for_status()
-        raw = (resp.json()["choices"][0]["message"].get("content") or "").strip()
-        m = re.search(r"\{.*\}", raw, flags=re.S)
-        if not m:
-            return None
-        parsed = json.loads(m.group(0))
-        bs = int(parsed.get("beat_sync_score", 0))
-        pm = int(parsed.get("pitch_match_score", 0))
-        vc = int(parsed.get("voice_clarity_score", 0))
-        ns = int(parsed.get("naturalness_score", 0))
-        mc = int(parsed.get("musical_comedy_score", 0))
-        passed = (bs >= 7 and pm >= 7 and vc >= 7 and ns >= 7)
-        rec_patches = parsed.get("recommended_patches", [])
-        if not isinstance(rec_patches, list):
-            rec_patches = []
+        bs, pm_, vc, ns, mc = (int(parsed.get(k, 0)) for k in (
+            "beat_sync_score", "pitch_match_score", "voice_clarity_score", "naturalness_score", "musical_comedy_score"))
+        rec = parsed.get("recommended_patches", [])
         return AudioCriticResult(
-            model=model,
+            model=route["model"],
             beat_sync_score=bs,
-            pitch_match_score=pm,
+            pitch_match_score=pm_,
             voice_clarity_score=vc,
             naturalness_score=ns,
             musical_comedy_score=mc,
-            passed=passed,
+            passed=(bs >= 7 and pm_ >= 7 and vc >= 7 and ns >= 7),
             verdict=str(parsed.get("verdict", "")),
             timestamped_issues=[str(x) for x in parsed.get("timestamped_issues", [])],
-            recommended_patches=[p for p in rec_patches if isinstance(p, dict)],
+            recommended_patches=[p for p in rec if isinstance(p, dict)] if isinstance(rec, list) else [],
         )
-    except Exception:
+    except (TypeError, ValueError):
         return None
 
 def verify_render(
@@ -280,6 +270,8 @@ def verify_render(
 
     for tr in lead_tracks:
         for ev in tr.events:
+            if not ev.audio:
+                continue
             s0 = max(0, int(ev.timeline_start_ms * SR / 1000))
             s1 = min(len(lead_y), int(ev.timeline_end_ms * SR / 1000))
             seg = lead_y[s0:s1]
@@ -350,7 +342,7 @@ def verify_render(
             # Generalized Full-Phrase Completion Gate: catch mid-word cuts on lead phrases (>=260ms, non-stutter)
             clip_dur_ms = max(1, ev.clip_end_ms - ev.clip_start_ms)
             slot_dur_ms = max(1, ev.timeline_end_ms - ev.timeline_start_ms)
-            is_stutter = ev.text.strip().endswith("-") or clip_dur_ms < 260
+            is_stutter = ev.sung_note or ev.text.strip().endswith("-") or clip_dur_ms < 260
             if not is_stutter and tr.role == "phrase" and ev.fit_duration:
                 if slot_dur_ms + 25 < clip_dur_ms:
                     issues.append(VerificationIssue(
@@ -469,14 +461,14 @@ def verify_render(
 
     critic: AudioCriticResult | None = None
     if enable_audio_critic:
-        critic = critique_audio_with_gemini(mix_wav, song_context=song_context)
+        critic = critique_render(mix_wav, edl, diag_audio, diag_sb, song_context=song_context)
         if critic is not None and not critic.passed:
             issues.append(VerificationIssue(
                 kind="audio_critic_fail", severity="error",
                 measured=float(min(critic.beat_sync_score, critic.pitch_match_score, critic.voice_clarity_score)),
                 target=7.0,
                 delta=float(7 - min(critic.beat_sync_score, critic.pitch_match_score, critic.voice_clarity_score)),
-                suggestion=f"Gemini audio critic rejected: {critic.verdict}",
+                suggestion=f"Stage 2 critic rejected: {critic.verdict}",
             ))
 
     truncated_count = sum(1 for iss in issues if iss.kind == "phrase_truncation")
@@ -523,7 +515,7 @@ def render_and_verify_loop(
     enable_audio_critic: bool = False,
     song_context: str = "",
 ) -> tuple[EDL, VerificationReport, dict[str, Path]]:
-    """5-Pass RSI Loop: render -> strict DSP verify -> Gemini audio listening critic -> apply DSP + critic patches."""
+    """Multi-pass RSI loop: render -> strict DSP verify -> omp-routed critic -> apply DSP + critic patches."""
     cur_edl = edl
     best_edl = edl
     best_score = -10**9
@@ -533,21 +525,7 @@ def render_and_verify_loop(
     for p_idx in range(1, max_passes + 1):
         pass_dir = work_dir / f"pass_{p_idx}"
         artifacts = render_edl(cur_edl, out_mp4, work_dir=pass_dir)
-        # Build compact EDL summary so Gemini critic can return exact surgical event patches
-        ev_summary = [
-            {
-                "event_id": ev.id,
-                "t_ms": [ev.timeline_start_ms, ev.timeline_end_ms],
-                "text": ev.text,
-                "midi": ev.target_midi,
-                "pitch_mode": ev.pitch_mode,
-                "pitch_shift_st": ev.pitch_shift_st,
-                "gain_db": ev.gain_db,
-            }
-            for tr in cur_edl.tracks[:1]
-            for ev in tr.events
-        ]
-        # Run Stage 1 DSP; when enable_audio_critic=True, audition with Gemini every pass after DSP is clean (or from pass 2+)
+        # Stage 1 DSP every pass; Stage 2 critic (omp vision role) reads that pass's dashboards + measurements
         report = verify_render(
             cur_edl,
             artifacts["video"],
@@ -561,7 +539,12 @@ def render_and_verify_loop(
         report.pass_number = p_idx
 
         if enable_audio_critic:
-            critic = critique_audio_with_gemini(artifacts["mix_wav"], song_context=song_context, edl_summary=ev_summary)
+            critic = critique_render(
+                artifacts["mix_wav"], cur_edl,
+                Path(report.diag_audio_path) if report.diag_audio_path else None,
+                Path(report.diag_storyboard_path) if report.diag_storyboard_path else None,
+                song_context=song_context,
+            )
             if critic is not None:
                 report.audio_critic = critic
                 report.gemini_critique = critic.verdict
@@ -630,7 +613,7 @@ def render_and_verify_loop(
                     "fields": {"clip_end_ms": new_clip_end, "timeline_end_ms": new_tl_end},
                 })
 
-        # Merge Gemini listening critic's own structured surgical patches for RSI self-improvement!
+        # Merge the Stage 2 critic's structured patches (sung notes keep the ±3 st no-robot limit)
         if report.audio_critic and report.audio_critic.recommended_patches:
             for cp in report.audio_critic.recommended_patches[:8]:
                 op = cp.get("op")
@@ -643,7 +626,8 @@ def render_and_verify_loop(
                         if k == "pitch_mode" and v in ("follow_guide", "flatten_and_shift", "preserve_contour", "none"):
                             safe_fields[k] = v
                         elif k == "pitch_shift_st":
-                            safe_fields[k] = float(np.clip(float(v), -8.0, 8.0))
+                            lim = 3.0 if ev_lookup[cp["event_id"]].sung_note else 8.0
+                            safe_fields[k] = float(np.clip(float(v), -lim, lim))
                         elif k == "gain_db":
                             safe_fields[k] = float(np.clip(float(v), -6.0, 6.0))
                         elif k in ("timeline_start_ms", "timeline_end_ms", "clip_start_ms", "clip_end_ms"):
@@ -694,11 +678,11 @@ def render_and_verify_loop(
                                 sf_map[k] = float(np.clip(float(v), -4.0, 5.0))
                             elif k in ("timeline_start_ms", "timeline_end_ms", "clip_start_ms", "clip_end_ms"):
                                 sf_map[k] = max(0, int(v))
-                        # Enforce non-truncation invariant on Opus patches too
+                        # Enforce non-truncation invariant on refiner patches (sung notes are retimed syllables, exempt)
                         ns = sf_map.get("timeline_start_ms", ev_cur.timeline_start_ms)
                         ne = sf_map.get("timeline_end_ms", ev_cur.timeline_end_ms)
                         cd = sf_map.get("clip_end_ms", ev_cur.clip_end_ms) - sf_map.get("clip_start_ms", ev_cur.clip_start_ms)
-                        if ne - ns < cd:
+                        if not ev_cur.sung_note and ne - ns < cd:
                             sf_map["timeline_end_ms"] = min(cur_edl.duration_ms - 10, ns + cd + 30)
                         if sf_map:
                             patches.append({"op": "update_event", "event_id": op_p["event_id"], "fields": sf_map})

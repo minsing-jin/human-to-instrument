@@ -105,8 +105,9 @@ def main(argv: list[str] | None = None) -> int:
     p_lr.add_argument("--language", default="ko", help="Song lyric language (ko/en/auto)")
     p_lr.add_argument("--intent", default="", help="Optional one-line comedy concept (leave blank for automatic direction)")
     p_lr.add_argument("--aspect", choices=["9:16", "1:1", "16:9"], default="9:16")
+    p_lr.add_argument("--delivery", choices=["sung", "phrase"], default="sung", help="sung = JFF style, each catchphrase syllable sung on a note of the original melody; phrase = whole catchphrase dropped into the lyric slot")
     p_lr.add_argument("--max-passes", type=int, default=3)
-    p_lr.add_argument("--critic", action="store_true", help="Enable Stage 2 Gemini native-audio critic")
+    p_lr.add_argument("--critic", action="store_true", help="Enable Stage 2 critic on the omp vision model (reads diag dashboards + per-note measurements)")
     p_lr.add_argument("--out-dir", required=True)
     args = parser.parse_args(argv)
 
@@ -254,7 +255,7 @@ def main(argv: list[str] | None = None) -> int:
         smap = extract_song_lyric_slots(Path(args.song), out_dir / "song", start_s=args.start_s, duration_s=args.duration_s, language=args.language, instrumental_path=Path(args.instrumental) if args.instrumental else None)
         catalog = build_catchphrase_catalog(bank)
         script = direct_lyric_parody(smap, catalog, user_intent=args.intent, use_llm=True)
-        edl = compose_lyric_parody_edl(smap, bank.sources, catalog, script, out_dir, aspect_ratio=args.aspect)
+        edl = compose_lyric_parody_edl(smap, bank.sources, catalog, script, out_dir, aspect_ratio=args.aspect, delivery=args.delivery)
         final_edl, report, artifacts = render_and_verify_loop(
             edl, out_dir / "lyric_parody.mp4", work_dir=out_dir / "passes",
             max_passes=args.max_passes, enable_audio_critic=args.critic,

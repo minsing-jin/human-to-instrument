@@ -34,7 +34,7 @@ from pydantic import BaseModel, Field
 
 from h2i.guide import separate_song_stems
 from h2i.instrument import analyze_song_key_and_grid, find_silence_bounded_phrase, nearest_in_key_midi
-from h2i.presets import SR, hz_to_midi
+from h2i.presets import SR, hz_to_midi, midi_to_hz
 from h2i.schema import (
     AspectRatio,
     BackingTrack,
@@ -197,6 +197,201 @@ def detect_p_center_offset_ms(audio_path: str | Path, clip_start_ms: int, clip_e
         return int(np.clip(offset_ms, 0, 160))
     except Exception:
         return 0
+
+# ------------------------------------------------------------------------------
+# Sung delivery (JFF style): one catchphrase syllable per note of the original melody
+# ------------------------------------------------------------------------------
+SUNG_MAX_SHIFT_ST = 3.0  # beyond this, Rubber Band formant shifting starts to sound like a different person
+
+
+def _guide_f0_track(vocals_wav: str | Path) -> np.ndarray:
+    """10ms-frame F0 (Hz, 0 = unvoiced) of the original singer's vocal estimate."""
+    y, sr = sf.read(str(vocals_wav), dtype="float64", always_2d=False)
+    if y.ndim > 1:
+        y = y.mean(axis=1)
+    if sr != SR:
+        y = librosa.resample(y, orig_sr=sr, target_sr=SR)
+    f0, _t = pw.harvest(y, SR, f0_floor=120.0, f0_ceil=1000.0, frame_period=10.0)
+    return f0
+
+
+def _melody_notes(guide_f0: np.ndarray, s_ms: int, e_ms: int, n_notes: int) -> list[tuple[int, int, float | None]]:
+    """Segment the original sung line into exactly `n_notes` notes: (start_ms, end_ms, median_midi).
+
+    Voiced runs split on gaps and >1.6 st pitch jumps; then the shortest notes merge into neighbours (or the
+    longest split) until the count matches the catchphrase syllable count. Each note sustains until the next onset.
+    """
+    a, b = max(0, s_ms // 10), min(len(guide_f0), e_ms // 10)
+    f = guide_f0[a:b]
+    if len(f) < 4 or n_notes < 1:
+        return []
+    m = np.where(f > 0, 12.0 * np.log2(np.maximum(f, 1.0) / 440.0) + 69.0, np.nan)
+    segs: list[tuple[int, int]] = []
+    cur: int | None = None
+    for i, v in enumerate(m):
+        if np.isnan(v):
+            if cur is not None and i - cur >= 4:
+                segs.append((cur, i))
+            cur = None
+            continue
+        if cur is None:
+            cur = i
+        elif i - cur >= 6 and abs(v - np.nanmedian(m[cur:i])) > 1.6:
+            segs.append((cur, i))
+            cur = i
+    if cur is not None and len(m) - cur >= 4:
+        segs.append((cur, len(m)))
+    if not segs:
+        return []
+    while len(segs) > n_notes:
+        k = min(range(len(segs)), key=lambda i: segs[i][1] - segs[i][0])
+        if k == 0:
+            j = 1
+        elif k == len(segs) - 1:
+            j = k - 1
+        else:
+            j = k - 1 if segs[k - 1][1] - segs[k - 1][0] < segs[k + 1][1] - segs[k + 1][0] else k + 1
+        lo, hi = min(k, j), max(k, j)
+        segs[lo:hi + 1] = [(segs[lo][0], segs[hi][1])]
+    while len(segs) < n_notes:
+        k = max(range(len(segs)), key=lambda i: segs[i][1] - segs[i][0])
+        s, e = segs[k]
+        if e - s < 8:
+            break
+        mid = (s + e) // 2
+        segs[k:k + 1] = [(s, mid), (mid, e)]
+    out: list[tuple[int, int, float | None]] = []
+    for i, (s, e) in enumerate(segs):
+        end = segs[i + 1][0] if i + 1 < len(segs) else e
+        vals = m[s:e]
+        med = float(np.nanmedian(vals)) if np.any(~np.isnan(vals)) else None
+        out.append(((a + s) * 10, (a + end) * 10, med))
+    return out
+
+
+def _split_syllables(audio_path: str | Path, c0_ms: int, c1_ms: int, n: int) -> list[tuple[int, int, float | None]]:
+    """Cut a catchphrase clip into `n` syllables at the deepest energy valleys: (start_ms, end_ms, median_midi).
+
+    Short-syllable F0 can jump an octave, so a syllable more than 9 st from the median of the other syllables'
+    pitch is folded by octaves toward it (the whole-clip F0 is not used: one octave error there would move every note).
+    """
+    y, sr = sf.read(str(audio_path), dtype="float32", always_2d=False)
+    if y.ndim > 1:
+        y = y.mean(axis=1)
+    seg = y[int(c0_ms * sr / 1000): int(c1_ms * sr / 1000)]
+    hop = int(sr * 0.005)
+    win = int(sr * 0.02)
+    env = np.convolve(np.abs(seg), np.ones(win, dtype=np.float32) / win, mode="same")[::hop]
+    # Trim leading/trailing silence so cuts are distributed over the voiced span only
+    on = np.where(env >= 0.12 * float(np.max(env) + 1e-9))[0]
+    lo_f, hi_f = (int(on[0]), int(on[-1]) + 1) if len(on) else (0, len(env))
+    # One cut per syllable boundary: the deepest valley within ±35% of a syllable around each evenly spaced boundary
+    # (a pure "deepest valley" pick lands every cut inside one long pause and leaves 50ms vs 1s pieces)
+    span = max(1, hi_f - lo_f)
+    cuts: list[int] = []
+    for j in range(1, n):
+        ideal = lo_f + span * j / n
+        w = max(2, int(0.35 * span / n))
+        a_, b_ = max(lo_f + 1, int(ideal - w)), min(hi_f - 1, int(ideal + w) + 1)
+        if b_ <= a_:
+            cuts.append(int(ideal))
+            continue
+        cuts.append(a_ + int(np.argmin(env[a_:b_])))
+    bounds_ms = [lo_f * 5] + sorted(c * 5 for c in cuts) + [min(c1_ms - c0_ms, hi_f * 5 + 40)]
+    out: list[tuple[int, int, float | None]] = []
+    for i in range(n):
+        s_ms, e_ms = c0_ms + bounds_ms[i], c0_ms + bounds_ms[i + 1]
+        piece = y[int(s_ms * sr / 1000): int(e_ms * sr / 1000)].astype(np.float64)
+        midi: float | None = None
+        if len(piece) >= int(sr * 0.04):
+            f0, _t = pw.harvest(piece, sr, f0_floor=75.0, f0_ceil=800.0, frame_period=5.0)
+            v = f0[f0 > 0]
+            if len(v) >= 4 and len(v) >= 0.2 * len(f0):
+                midi = float(hz_to_midi(float(np.median(v))))
+        out.append((s_ms, e_ms, midi))
+    pitched = [m for _, _, m in out if m is not None]
+    if len(pitched) >= 2:
+        ref = float(np.median(pitched))
+        out = [(s, e, m if (m is None or abs(m - ref) <= 9.0) else ref + ((m - ref + 6.0) % 12.0 - 6.0)) for s, e, m in out]
+    return out
+
+
+def _sung_target(note_midi: float, syl_midi: float, scale_pcs: list[int]) -> tuple[int, float]:
+    """Where a syllable should land for a melody note: (target_midi, shift_st from the syllable's pitch).
+
+    The melody note is moved to the syllable's octave. If that is still more than SUNG_MAX_SHIFT_ST away, the
+    syllable instead lands on the closest in-key note within reach, so it never sits between notes.
+    """
+    tgt = note_midi + 12.0 * round((syl_midi - note_midi) / 12.0)
+    if abs(tgt - syl_midi) <= SUNG_MAX_SHIFT_ST:
+        tgt_i = int(round(tgt))
+        return tgt_i, round(tgt_i - syl_midi, 2)
+    allowed = set(scale_pcs[:5]) if scale_pcs else set(range(12))
+    lo, hi = int(np.ceil(syl_midi - SUNG_MAX_SHIFT_ST)), int(np.floor(syl_midi + SUNG_MAX_SHIFT_ST))
+    cands = [c for c in range(lo, hi + 1) if c % 12 in allowed] or list(range(lo, hi + 1))
+    tgt_i = min(cands, key=lambda c: abs(c - tgt))
+    return tgt_i, round(tgt_i - syl_midi, 2)
+
+
+def _caption_prefix(text: str, k: int, n: int) -> str:
+    """First k of n syllables of a caption (Hangul syllables / words), so subtitles build up with each sung note."""
+    if k >= n:
+        return text
+    units = re.findall(r"[가-힣]|[A-Za-z0-9]+|[^\s가-힣A-Za-z0-9]+|\s+", text)
+    out, count = [], 0
+    for u in units:
+        if re.fullmatch(r"[가-힣]|[A-Za-z0-9]+", u):
+            if count == k:
+                break
+            count += 1
+        out.append(u)
+    return "".join(out).rstrip() + "-"
+
+def _beat_cut_broll(
+    lead_events: list[TimelineEvent],
+    song_map: SongLyricMap,
+    sources: list[SourceMedia],
+    catchphrases: list[CatchphraseEntry],
+    face_crop: dict[str, tuple[float, float, float, float] | None],
+) -> list[TimelineEvent]:
+    """Visual-only (audio=False) reaction cuts on every beat where no sung note plays, rotating through all speakers.
+
+    In JFF edits the screen never rests: while the original singer or the MR carries the bar, faces of the cast
+    keep cutting on the beat. Each cut shows the opening frames of a different catchphrase clip.
+    """
+    if not song_map.beats_ms or not catchphrases:
+        return []
+    busy = sorted((e.timeline_start_ms, e.timeline_end_ms) for e in lead_events)
+    beats = [b for b in song_map.beats_ms if b < song_map.duration_ms - 120]
+    if beats and beats[0] > 120:
+        beats.insert(0, 0)  # cover the intro before the first detected beat too
+    rot = sorted(catchphrases, key=lambda c: c.source_id)
+    src_ids = {s.id for s in sources}
+    out: list[TimelineEvent] = []
+    j = 0
+    for i, b0 in enumerate(beats):
+        b1 = beats[i + 1] if i + 1 < len(beats) else song_map.duration_ms
+        if any(s < b1 - 40 and e > b0 + 40 for s, e in busy):
+            continue
+        cp = rot[j % len(rot)]
+        j += 1
+        if cp.source_id not in src_ids:
+            continue
+        dur = b1 - b0
+        out.append(TimelineEvent(
+            id=f"broll_{i:03d}",
+            source_id=cp.source_id,
+            clip_id=cp.id,
+            clip_start_ms=cp.clip_start_ms,
+            clip_end_ms=min(cp.clip_end_ms, cp.clip_start_ms + dur),
+            timeline_start_ms=b0,
+            timeline_end_ms=b1,
+            text="",
+            pitch_mode="none",
+            audio=False,
+            visual_fx=VisualFX(flip_h=(j % 2 == 0), zoom_punch=1.12 if j % 4 == 1 else 1.04, crop=face_crop.get(cp.id)),
+        ))
+    return out
 
 def _measure_vocal_pitch_and_rms(y: np.ndarray, sr: int, s_ms: int, e_ms: int) -> tuple[int, float, float]:
     s0 = max(0, int(s_ms * sr / 1000))
@@ -478,7 +673,7 @@ def direct_lyric_parody(
             "4. pitch_mode: use 'preserve_contour' (gentle Rubber Band R3 chord matching, ZERO metallic artifacts!) or 'none' for raw comedic shouts.\n"
             "Return ONLY compact valid JSON (keep each rationale under 15 words): {\"title\": \"...\", \"concept\": \"...\", \"assignments\": [{\"slot_id\": \"slot_01\", \"action\": \"keep_original|substitute\", \"catchphrase_id\": \"...|null\", \"pitch_mode\": \"preserve_contour|none\", \"caption_override\": \"...|null\", \"rationale\": \"...\"}]}"
         )
-        parsed_dict = call_sota_director_json(prompt, prefer_model=None, max_tokens=3200)
+        parsed_dict = call_sota_director_json(prompt, max_tokens=3200)
         if parsed_dict and isinstance(parsed_dict.get("assignments"), list):
             try:
                 # Sanitize null pitch_mode on keep_original slots before Pydantic validation
@@ -512,8 +707,14 @@ def compose_lyric_parody_edl(
     out_dir: Path,
     aspect_ratio: AspectRatio = "9:16",
     backing_gain_db: float = -3.8,
+    delivery: Literal["phrase", "sung"] = "phrase",
 ) -> EDL:
-    """Build seamless composite backing (original singer on keep_original, muted on substitute) + full-screen JFF EDL."""
+    """Build seamless composite backing (original singer on keep_original, muted on substitute) + full-screen JFF EDL.
+
+    delivery="phrase": each catchphrase is dropped whole into its lyric slot (spoken, gently key-matched).
+    delivery="sung":   JFF style. Each catchphrase is split into syllables and every syllable is retimed and
+                       retuned onto one note of the original singer's melody in that slot (from song_map.vocals_wav).
+    """
     out_dir = out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -559,6 +760,11 @@ def compose_lyric_parody_edl(
         next_starts = [slot_by_id[na.slot_id].start_ms for na in sorted_assigns[idx_a + 1 :] if na.slot_id in slot_by_id]
         next_bound = (min(next_starts) - 25) if next_starts else (song_map.duration_ms - 20)
         desired_end = max(sl.end_ms, t0 + cp.duration_ms + 35)
+        if delivery == "sung":
+            # Sung lines follow the original slot exactly; the clip is retimed to fit it
+            planned_events.append((a, sl, cp, sl.start_ms, sl.end_ms))
+            last_end_ms = sl.end_ms
+            continue
         if next_bound - t0 < cp.duration_ms:
             if idx_a + 1 < len(sorted_assigns) and sorted_assigns[idx_a + 1].action == "substitute":
                 next_bound = min(song_map.duration_ms - 20, desired_end)
@@ -606,7 +812,59 @@ def compose_lyric_parody_edl(
         if a.slot_id not in planned_slot_ids and sl.text and not sl.text.startswith("("):
             captions.append(Caption(start_ms=sl.start_ms, end_ms=sl.end_ms, text=f"♪ {sl.text}", style="karaoke"))
 
-    for ev_i, (a, sl, cp, t0, t1) in enumerate(planned_events, start=1):
+    src_by_id = {s.id: s for s in sources}
+    guide_f0 = _guide_f0_track(song_map.vocals_wav) if delivery == "sung" else None
+    # Sung delivery is face-first: frame every catchphrase clip on its speaker (omp vision role; None = keep full frame)
+    face_crop: dict[str, tuple[float, float, float, float] | None] = {}
+    if delivery == "sung":
+        from h2i.cloud_api import locate_speaker_crop
+
+        panel_aspect = {"9:16": 9 / 16, "1:1": 1.0, "16:9": 16 / 9}[aspect_ratio]
+        for c in catchphrases:
+            s = src_by_id.get(c.source_id)
+            if s is not None and s.has_video:
+                face_crop[c.id] = locate_speaker_crop(s.path, (c.clip_start_ms + c.clip_end_ms) // 2, s.width, s.height, panel_aspect)
+    ev_n = 0
+    for line_i, (a, sl, cp, t0, t1) in enumerate(planned_events, start=1):
+        label = a.caption_override or cp.text
+        if guide_f0 is not None:
+            src_obj = src_by_id.get(cp.source_id)
+            notes = _melody_notes(guide_f0, sl.start_ms, sl.end_ms, count_syllables(cp.text)) if src_obj else []
+            if notes:
+                # Unvoiced shouts (clip F0 = 0) keep their pitch and only follow the rhythm
+                sylls = _split_syllables(src_obj.audio_path, cp.clip_start_ms, cp.clip_end_ms, len(notes))
+                if cp.f0_hz <= 0:
+                    sylls = [(s, e, None) for s, e, _ in sylls]
+                for k, ((n0, n1, n_midi), (c0, c1, c_midi)) in enumerate(zip(notes, sylls)):
+                    ev_n += 1
+                    tgt, shift = None, 0.0
+                    if n_midi is not None and c_midi is not None:
+                        tgt, shift = _sung_target(n_midi, c_midi, song_map.scale_pitch_classes)
+                    lead_events.append(TimelineEvent(
+                        id=f"lyr_{line_i:02d}_{k + 1:02d}",
+                        source_id=cp.source_id,
+                        clip_id=cp.id,
+                        clip_start_ms=c0,
+                        clip_end_ms=c1,
+                        timeline_start_ms=n0,
+                        timeline_end_ms=n1,
+                        text=label,
+                        source_f0_hz=float(midi_to_hz(c_midi)) if c_midi is not None else 0.0,
+                        # target is the note actually sung: the melody note in this voice's octave
+                        target_midi=tgt,
+                        pitch_shift_st=shift,
+                        pitch_mode="preserve_contour" if tgt is not None else "none",
+                        fit_duration=True,
+                        sung_note=True,
+                        gain_db=2.2,
+                        pan=0.0,
+                        # Video punch: face crop, alternate mirror per note, harder zoom on the line's first note
+                        visual_fx=VisualFX(flip_h=(k % 2 == 1), zoom_punch=1.16 if k == 0 else 1.06 + 0.02 * (k % 3), crop=face_crop.get(cp.id)),
+                    ))
+                    # Chop-synced caption: the catchphrase builds up syllable by syllable
+                    captions.append(Caption(start_ms=n0, end_ms=n1 if k + 1 < len(notes) else t1, text=_caption_prefix(label, k + 1, len(notes)), style="impact_pop"))
+                continue
+
         tgt_midi = None
         shift_st = 0.0
         pm = a.pitch_mode
@@ -631,9 +889,9 @@ def compose_lyric_parody_edl(
         elif pm == "follow_guide":
             tgt_midi = sl.median_midi
 
-        label = a.caption_override or cp.text
+        ev_n += 1
         lead_events.append(TimelineEvent(
-            id=f"lyr_{ev_i:03d}",
+            id=f"lyr_{ev_n:03d}",
             source_id=cp.source_id,
             clip_id=cp.id,
             clip_start_ms=cp.clip_start_ms,
@@ -648,9 +906,14 @@ def compose_lyric_parody_edl(
             fit_duration=True,
             gain_db=2.2,
             pan=0.0,
-            visual_fx=VisualFX(flip_h=(ev_i % 2 == 0), zoom_punch=1.08),
+            visual_fx=VisualFX(flip_h=(ev_n % 2 == 0), zoom_punch=1.08),
         ))
         captions.append(Caption(start_ms=t0, end_ms=t1, text=label, style="impact_pop"))
+
+    if delivery == "sung" and lead_events:
+        lead_events.extend(_beat_cut_broll(lead_events, song_map, sources, catchphrases, face_crop))
+        lead_events.sort(key=lambda e: e.timeline_start_ms)
+
     edl = EDL(
         mode="dialogue_musical",
         bpm=song_map.bpm,

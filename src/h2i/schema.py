@@ -70,6 +70,8 @@ class VisualFX(BaseModel):
     reverse: bool = False
     zoom_punch: float = 1.0
     flash: bool = False
+    # Source-frame crop (x, y, w, h) normalized 0..1, applied before panel scaling (e.g. zoom onto a speaker's face)
+    crop: tuple[float, float, float, float] | None = None
 
 
 class TimelineEvent(BaseModel):
@@ -86,6 +88,11 @@ class TimelineEvent(BaseModel):
     pitch_mode: PitchMode = "preserve_contour"
     pitch_shift_st: float = 0.0
     fit_duration: bool = False
+    # One syllable of a catchphrase sung on one note of the original melody: time-stretch range widens to
+    # [0.45, 2.2] regardless of pitch_mode, and the full-phrase completion gate does not apply.
+    sung_note: bool = False
+    # False = visual-only B-roll cut (not mixed, not verified)
+    audio: bool = True
     gain_db: float = 0.0
     pan: float = 0.0
     visual_fx: VisualFX = Field(default_factory=VisualFX)

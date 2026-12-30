@@ -196,6 +196,32 @@ def test_lyric_director_fit_check_and_composite_backing(tmp_path: Path) -> None:
     assert tuned
     for ev in tuned:
         assert abs(ev.pitch_shift_st - (ev.target_midi - hz_to_midi(ev.source_f0_hz))) < 0.02
+
+    # Sung delivery: every substituted line becomes one event per syllable inside its lyric slot, shifts capped at ±3 st
+    from h2i.lyric_director import _melody_notes
+    # Pitched guide vocal: a sung-vowel-like tone (harmonics + light vibrato) at each slot's melody note
+    t = np.arange(int(SR * 5.0)) / SR
+    guide = np.zeros_like(t)
+    for sl in smap.slots:
+        m = (t >= sl.start_ms / 1000) & (t < sl.end_ms / 1000)
+        f0 = 440.0 * 2 ** ((sl.median_midi - 69) / 12) * (1 + 0.004 * np.sin(2 * np.pi * 5.5 * t[m]))
+        ph = 2 * np.pi * np.cumsum(f0) / SR
+        guide[m] = sum(0.3 / h * np.sin(h * ph) for h in range(1, 6))
+    sf.write(tmp_path / "guide.wav", guide.astype(np.float32), SR)
+    smap = smap.model_copy(update={"vocals_wav": str(tmp_path / "guide.wav")})
+    sung = compose_lyric_parody_edl(smap, bank.sources, cps, script, tmp_path / "out_sung", delivery="sung")
+    notes = [ev for ev in sung.tracks[0].events if ev.sung_note]
+    assert notes and all(ev.audio for ev in notes)
+    slots = {s.slot_id: s for s in smap.slots}
+    for a in (a for a in script.assignments if a.action == "substitute"):
+        sl = slots[a.slot_id]
+        line = [ev for ev in notes if sl.start_ms <= ev.timeline_start_ms < sl.end_ms]
+        assert len(line) == next(c.syllables for c in cps if c.id == a.catchphrase_id)
+        assert all(abs(ev.pitch_shift_st) <= 3.0 for ev in line)
+        assert all(line[i].timeline_end_ms <= line[i + 1].timeline_start_ms for i in range(len(line) - 1))
+    f0 = np.zeros(300)
+    f0[10:60], f0[60:110], f0[150:200] = 261.6, 329.6, 392.0  # C4, E4, gap, G4
+    assert [round(m) for _, _, m in _melody_notes(f0, 0, 3000, 3)] == [60, 64, 67]
     p_off = detect_p_center_offset_ms(bank.sources[0].audio_path, 400, 950)
     assert 0 <= p_off <= 160
 
