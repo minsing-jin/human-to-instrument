@@ -21,14 +21,14 @@ The attempts and why they failed are written up in the [retrospective](docs/07-r
 
 ### Last automatic version (`h2i sing`): speech scene + ILLIT
 
-https://github.com/user-attachments/assets/6164dfbf-075f-4d73-98da-acdfa0fe2fa1
+https://github.com/user-attachments/assets/44f6006e-3d6b-443e-9351-3fae448b6ea7
 
 ### Last automatic version (`h2i sing`): talk video + APT
 
-https://github.com/user-attachments/assets/1adeb2c1-452a-4d26-9d6f-caf7c71b3655
+https://github.com/user-attachments/assets/29edfbba-4126-44f6-a891-71d518fa2ddf
 
 <details>
-<summary><b>Show the 5 earlier versions</b></summary>
+<summary><b>Show the earlier versions and a comparison</b></summary>
 
 **1. One syllable per note (meme clips + ILLIT)**
 
@@ -49,6 +49,10 @@ https://github.com/user-attachments/assets/1c4b4f8b-a451-4f37-b063-e8906485d662
 **5. First automatic version: talk video + APT**
 
 https://github.com/user-attachments/assets/30d3b0e5-d722-4321-98c6-0bad84261a37
+
+**Note-by-note edit, before and after**
+
+https://github.com/user-attachments/assets/06932bef-9368-4f64-86a6-d9f961a3d8bc
 
 </details>
 
