@@ -91,6 +91,10 @@ class TimelineEvent(BaseModel):
     # One syllable of a catchphrase sung on one note of the original melody: time-stretch range widens to
     # [0.45, 2.2] regardless of pitch_mode, and the full-phrase completion gate does not apply.
     sung_note: bool = False
+    # Apply pitch_shift_st and the timeline length exactly (the whole clip is retimed, nothing is trimmed)
+    exact_shift: bool = False
+    # Lead-in before the accent (soft "엄..." / "아..."): the clip starts early so the accent, not the start, is on the beat
+    pickup_ms: int = 0
     # False = visual-only B-roll cut (not mixed, not verified)
     audio: bool = True
     gain_db: float = 0.0

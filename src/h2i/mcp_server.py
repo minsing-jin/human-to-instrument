@@ -263,11 +263,11 @@ def build_lyric_parody_remix(
     language: str = "ko",
     user_intent: str = "",
     aspect_ratio: Literal["9:16", "1:1", "16:9"] = "9:16",
-    delivery: Literal["sung", "phrase"] = "sung",
+    delivery: Literal["full", "sung", "phrase"] = "full",
     max_passes: int = 3,
     enable_audio_critic: bool = True,
 ) -> str:
-    """JFF-style Famous-Song Lyric Substitution: fit check, song/MR split, catchphrases mapped onto sung lyric slots, RSI verification. delivery='sung' sings each catchphrase syllable on a note of the original melody."""
+    """JFF-style Famous-Song Lyric Substitution: fit check, song/MR split, catchphrases mapped onto sung lyric slots, RSI verification. delivery='full' (default) says every catchphrase whole, placed and tuned on the melody line by the arranger; 'sung' sings one syllable per melody note."""
     from h2i.lyric_director import (
         assess_source_fit, build_catchphrase_catalog, compose_lyric_parody_edl,
         direct_lyric_parody, extract_song_lyric_slots,
@@ -278,7 +278,7 @@ def build_lyric_parody_remix(
     fit = assess_source_fit(bank, has_vocal_song=True)
     smap = extract_song_lyric_slots(Path(song_path), odir / "song", start_s=start_s, duration_s=duration_s, language=language, instrumental_path=Path(instrumental_path) if instrumental_path else None)
     catalog = build_catchphrase_catalog(bank)
-    script = direct_lyric_parody(smap, catalog, user_intent=user_intent, use_llm=True)
+    script = direct_lyric_parody(smap, catalog, user_intent=user_intent, use_llm=True, delivery=delivery)
     edl = compose_lyric_parody_edl(smap, bank.sources, catalog, script, odir, aspect_ratio=aspect_ratio, delivery=delivery)
     final_edl, report, artifacts = render_and_verify_loop(
         edl, odir / "lyric_parody.mp4", work_dir=odir / "passes",

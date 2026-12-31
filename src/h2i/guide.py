@@ -7,7 +7,9 @@ any real song into (vocals.wav, no_vocals.wav) via Demucs and extracts the exact
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -42,8 +44,39 @@ class SongGuide(BaseModel):
     notes: list[GuideNote] = Field(default_factory=list)
 
 
+def demucs_bin() -> str | None:
+    return os.environ.get("H2I_DEMUCS") or shutil.which("demucs")
+
+
+def separate_local(media: Path, out_dir: Path, start_s: float = 0.0, duration_s: float | None = None) -> tuple[Path, Path]:
+    """Split any audio/video into (vocals.wav, no_vocals.wav) with the installed Demucs CLI. Cached per input + window."""
+    media = Path(media).resolve()
+    st = media.stat()
+    tag = hashlib.sha1(f"{media}|{st.st_size}|{st.st_mtime_ns}|{start_s}|{duration_s}".encode()).hexdigest()[:8]
+    name = f"{media.stem}_{tag}"
+    root = Path(out_dir).resolve() / "stems"
+    done = root / "htdemucs" / name
+    vocals, backing = done / "vocals.wav", done / "no_vocals.wav"
+    if vocals.exists() and backing.exists():
+        return vocals, backing
+    exe = demucs_bin()
+    if not exe:
+        raise RuntimeError("demucs not found: install it (pip install demucs) or set H2I_DEMUCS to the executable")
+    root.mkdir(parents=True, exist_ok=True)
+    wav = root / f"{name}.wav"
+    window = (["-ss", f"{start_s}"] if start_s else []) + (["-t", f"{duration_s}"] if duration_s else [])
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", *window, "-i", str(media), "-vn", "-ar", str(SR), "-ac", "2", str(wav)], check=True)
+    env = {**os.environ, "OMP_NUM_THREADS": os.environ.get("OMP_NUM_THREADS", "2")}
+    subprocess.run([exe, "-n", "htdemucs", "--two-stems=vocals", "--shifts", "0", "-d", "cpu", "-j", "1", "-o", str(root), str(wav)],
+                   check=True, capture_output=True, env=env)
+    wav.unlink(missing_ok=True)
+    return vocals, backing
+
+
 def separate_song_stems(song_path: Path, out_dir: Path, start_s: float = 0.0, duration_s: float | None = None) -> tuple[Path, Path]:
-    """Cloud-API-first stem separation (Modal BS-RoFormer/Stem-Fission, LALAL.AI v1, or zero-ML FFmpeg Mid-Side)."""
+    """Local Demucs when installed; otherwise the cloud stem APIs."""
+    if demucs_bin():
+        return separate_local(song_path, out_dir, start_s=start_s, duration_s=duration_s)
     from h2i.cloud_api import separate_stems_cloud
     vocals_out, backing_out, _provider = separate_stems_cloud(song_path, out_dir, start_s=start_s, duration_s=duration_s)
     return vocals_out, backing_out

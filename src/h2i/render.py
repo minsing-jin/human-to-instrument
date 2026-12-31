@@ -342,7 +342,7 @@ def _synth_event_audio(
     if ev.pitch_mode == "follow_guide" and guide_audio is not None:
         guide_curve = _extract_guide_f0_curve(guide_audio, ev.timeline_start_ms, ev.timeline_end_ms, SR)
 
-    if ev.sung_note:
+    if ev.sung_note or ev.exact_shift:
         # Composer already measured this syllable: pitch_shift_st is the exact shift onto the melody note
         ratio = float(np.clip(target_len / max(1, len(raw)), 0.45, 2.2))
         st = ev.pitch_shift_st if ev.pitch_mode != "none" else 0.0

@@ -287,6 +287,8 @@ def verify_render(
                 hits = np.where(rms >= peak_rms * 0.20)[0]
                 if len(hits) > 0:
                     beat_err_ms = float(hits[0] * 5.0)
+            onset_ms = beat_err_ms
+            beat_err_ms -= ev.pickup_ms  # a deliberate lead-in is not drift
             beat_errors.append(abs(beat_err_ms))
 
             if abs(beat_err_ms) > BEAT_MEDIAN_THRESHOLD_MS:
@@ -297,7 +299,7 @@ def verify_render(
                 ))
 
             # 1b) Measure distance from actual vocal onset to the REAL backing track sub-beat grid!
-            actual_onset_ms = ev.timeline_start_ms + beat_err_ms
+            actual_onset_ms = ev.timeline_start_ms + (ev.pickup_ms if ev.pickup_ms else onset_ms)
             bk_err_ms = 0.0
             if backing_subbeats:
                 bk_err_ms = min(abs(actual_onset_ms - sb) for sb in backing_subbeats)
@@ -309,8 +311,11 @@ def verify_render(
             ev_in_tune_pct = 100.0
             if ev.target_midi is not None and ev.pitch_mode != "none":
                 y64 = seg.astype(np.float64)
-                f0_raw, t = pw.dio(y64, SR, f0_floor=65.0, f0_ceil=1000.0, frame_period=5.0)
-                f0 = pw.stonemask(y64, f0_raw, t, SR)
+                if ev.exact_shift:  # same estimator the arranger used; dio drops octaves on shouted phrases
+                    f0, t = pw.harvest(y64, SR, f0_floor=70.0, f0_ceil=800.0, frame_period=10.0)
+                else:
+                    f0_raw, t = pw.dio(y64, SR, f0_floor=65.0, f0_ceil=1000.0, frame_period=5.0)
+                    f0 = pw.stonemask(y64, f0_raw, t, SR)
                 voiced = f0[f0 > 0]
                 if len(voiced) >= 3:
                     med_hz = float(np.median(voiced))
@@ -344,7 +349,7 @@ def verify_render(
             slot_dur_ms = max(1, ev.timeline_end_ms - ev.timeline_start_ms)
             is_stutter = ev.sung_note or ev.text.strip().endswith("-") or clip_dur_ms < 260
             if not is_stutter and tr.role == "phrase" and ev.fit_duration:
-                if slot_dur_ms + 25 < clip_dur_ms:
+                if slot_dur_ms + 25 < clip_dur_ms and not ev.exact_shift:
                     issues.append(VerificationIssue(
                         event_id=ev.id, track_id=tr.id, kind="phrase_truncation", severity="error",
                         measured=float(slot_dur_ms), target=float(clip_dur_ms),
@@ -626,7 +631,7 @@ def render_and_verify_loop(
                         if k == "pitch_mode" and v in ("follow_guide", "flatten_and_shift", "preserve_contour", "none"):
                             safe_fields[k] = v
                         elif k == "pitch_shift_st":
-                            lim = 3.0 if ev_lookup[cp["event_id"]].sung_note else 8.0
+                            lim = 3.0 if ev_lookup[cp["event_id"]].sung_note or ev_lookup[cp["event_id"]].exact_shift else 8.0
                             safe_fields[k] = float(np.clip(float(v), -lim, lim))
                         elif k == "gain_db":
                             safe_fields[k] = float(np.clip(float(v), -6.0, 6.0))
@@ -682,7 +687,7 @@ def render_and_verify_loop(
                         ns = sf_map.get("timeline_start_ms", ev_cur.timeline_start_ms)
                         ne = sf_map.get("timeline_end_ms", ev_cur.timeline_end_ms)
                         cd = sf_map.get("clip_end_ms", ev_cur.clip_end_ms) - sf_map.get("clip_start_ms", ev_cur.clip_start_ms)
-                        if not ev_cur.sung_note and ne - ns < cd:
+                        if not (ev_cur.sung_note or ev_cur.exact_shift) and ne - ns < cd:
                             sf_map["timeline_end_ms"] = min(cur_edl.duration_ms - 10, ns + cd + 30)
                         if sf_map:
                             patches.append({"op": "update_event", "event_id": op_p["event_id"], "fields": sf_map})

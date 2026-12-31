@@ -225,6 +225,24 @@ def test_lyric_director_fit_check_and_composite_backing(tmp_path: Path) -> None:
     p_off = detect_p_center_offset_ms(bank.sources[0].audio_path, 400, 950)
     assert 0 <= p_off <= 160
 
+    # Full delivery: every phrase is played whole (clip bounds untouched, exact retime), never overlapping
+    full = compose_lyric_parody_edl(smap, bank.sources, cps, script, tmp_path / "out_full", delivery="full")
+    said = [ev for ev in full.tracks[0].events if ev.audio]
+    by_id = {c.id: c for c in cps}
+    assert said and all(ev.exact_shift and not ev.sung_note for ev in said)
+    for ev in said:
+        cp = by_id[ev.clip_id]
+        assert (ev.clip_start_ms, ev.clip_end_ms) == (cp.clip_start_ms, cp.clip_end_ms)
+        assert 0.85 * cp.duration_ms - 1 <= ev.timeline_end_ms - ev.timeline_start_ms <= 1.2 * cp.duration_ms + 1
+        assert abs(ev.pitch_shift_st) <= 3.0
+    assert all(a.timeline_end_ms <= b.timeline_start_ms for a, b in zip(said, said[1:]))
+    # the screen is covered end to end (no black gaps) and never mirrored
+    cursor = 0
+    for ev in full.tracks[0].events:
+        assert ev.timeline_start_ms <= cursor + 25 and not ev.visual_fx.flip_h
+        cursor = max(cursor, ev.timeline_end_ms)
+    assert cursor >= smap.duration_ms - 25
+
 
 def test_mcp_server_exposes_expected_tools() -> None:
     presets = json.loads(list_presets())
@@ -241,3 +259,45 @@ def test_mcp_server_exposes_expected_tools() -> None:
         "build_human_instrument_remix",
         "build_lyric_parody_remix",
     }.issubset(tool_names)
+
+
+def test_sing_makes_a_video_sing_the_song_melody(tmp_path: Path, monkeypatch) -> None:
+    import h2i.sing as sing
+
+    # a "song vocal" of four notes, a rest, then four more
+    tune = [64, 67, 69, 67, None, 62, 64, 65, 64]
+    parts = []
+    for midi in tune:
+        t = np.arange(int(SR * (0.9 if midi is None else 0.35))) / SR
+        if midi is None:
+            parts.append(np.zeros_like(t))
+            continue
+        hz = 440.0 * 2 ** ((midi - 69) / 12)
+        env = np.minimum(1.0, np.minimum(t / 0.02, (t[-1] - t) / 0.05))
+        parts.append(sum(np.sin(2 * np.pi * hz * k * t) / k for k in range(1, 5)) * env * 0.4)
+    song = tmp_path / "song.wav"
+    sf.write(str(song), np.concatenate(parts).astype(np.float32), SR)
+    video = _make_synthetic_human_video(tmp_path / "friend.mp4")
+
+    def _no_separation(media: Path, out_dir: Path, start_s: float = 0.0, duration_s: float | None = None):
+        wav = tmp_path / f"{Path(media).stem}_voice.wav"
+        subprocess.run(["ffmpeg", "-y", "-i", str(media), "-vn", "-ar", str(SR), "-ac", "1", str(wav)], check=True, capture_output=True)
+        quiet = tmp_path / "bed.wav"
+        if not quiet.exists():
+            sf.write(str(quiet), np.zeros(int(SR * 4.1), dtype=np.float32), SR)
+        return wav, quiet
+
+    monkeypatch.setattr(sing, "separate_local", _no_separation)
+    report = sing.sing_remix([video], song, tmp_path / "out", seconds=4.1)
+
+    assert report["song_notes"] == 8
+    assert report["notes_measured"] >= 6
+    assert report["within_50_cents"] >= report["notes_measured"] - 2
+    assert Path(report["video"]).stat().st_size > 10_000
+
+    # no note is ever edited hard: capped pitch move, capped length change
+    syllable = {"start": 0, "end": 200, "midi": 57.0}
+    for midi, length in ((72, 1000), (50, 80), (58, 250)):
+        _, src_ms, out_ms, shift = sing.sing_note(np.ones(SR, dtype=np.float32) * 0.1, syllable, midi, length, tmp_path, "cap")
+        assert abs(shift) <= sing.MAX_SHIFT + 1 and sing.MIN_STRETCH - 0.01 <= out_ms / src_ms <= sing.MAX_STRETCH + 0.01
+        assert out_ms <= length

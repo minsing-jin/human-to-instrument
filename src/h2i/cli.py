@@ -105,10 +105,19 @@ def main(argv: list[str] | None = None) -> int:
     p_lr.add_argument("--language", default="ko", help="Song lyric language (ko/en/auto)")
     p_lr.add_argument("--intent", default="", help="Optional one-line comedy concept (leave blank for automatic direction)")
     p_lr.add_argument("--aspect", choices=["9:16", "1:1", "16:9"], default="9:16")
-    p_lr.add_argument("--delivery", choices=["sung", "phrase"], default="sung", help="sung = JFF style, each catchphrase syllable sung on a note of the original melody; phrase = whole catchphrase dropped into the lyric slot")
+    p_lr.add_argument("--delivery", choices=["full", "sung", "phrase"], default="full", help="full = every catchphrase said whole, placed and tuned on the melody line by the arranger; sung = one syllable per melody note; phrase = whole catchphrase dropped into the lyric slot")
     p_lr.add_argument("--max-passes", type=int, default=3)
     p_lr.add_argument("--critic", action="store_true", help="Enable Stage 2 critic on the omp vision model (reads diag dashboards + per-note measurements)")
     p_lr.add_argument("--out-dir", required=True)
+    # sing (automatic: any person's video + any song -> the person sings the melody)
+    p_sg = sub.add_parser("sing", help="Turn a person's video into the singer of a song (automatic: voice separation, notes, syllables, edit)")
+    p_sg.add_argument("--sources", nargs="+", required=True, help="Videos of the person(s); background music is removed")
+    p_sg.add_argument("--song", required=True, help="Song with its original vocal (audio or video)")
+    p_sg.add_argument("--start-s", type=float, default=0.0)
+    p_sg.add_argument("--duration-s", type=float, default=20.0)
+    p_sg.add_argument("--plan", default=None, help="Edited plan.json from an earlier run (which phrase goes on which line / rest)")
+    p_sg.add_argument("--acappella", action="store_true", help="No instrumental: voice only")
+    p_sg.add_argument("--out-dir", required=True)
     args = parser.parse_args(argv)
 
     if args.cmd == "presets":
@@ -243,6 +252,12 @@ def main(argv: list[str] | None = None) -> int:
         from h2i.studio_server import serve_studio
         serve_studio(host=args.host, port=args.port, workspace=Path(args.workspace))
         return 0
+    if args.cmd == "sing":
+        from h2i.sing import sing_remix
+        report = sing_remix([Path(p) for p in args.sources], Path(args.song), Path(args.out_dir), start_s=args.start_s,
+                            seconds=args.duration_s, plan_path=Path(args.plan) if args.plan else None, acappella=args.acappella)
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
     if args.cmd == "lyric-remix":
         from h2i.lyric_director import (
             assess_source_fit, build_catchphrase_catalog, compose_lyric_parody_edl,
@@ -254,7 +269,7 @@ def main(argv: list[str] | None = None) -> int:
         fit = assess_source_fit(bank, has_vocal_song=True)
         smap = extract_song_lyric_slots(Path(args.song), out_dir / "song", start_s=args.start_s, duration_s=args.duration_s, language=args.language, instrumental_path=Path(args.instrumental) if args.instrumental else None)
         catalog = build_catchphrase_catalog(bank)
-        script = direct_lyric_parody(smap, catalog, user_intent=args.intent, use_llm=True)
+        script = direct_lyric_parody(smap, catalog, user_intent=args.intent, use_llm=True, delivery=args.delivery)
         edl = compose_lyric_parody_edl(smap, bank.sources, catalog, script, out_dir, aspect_ratio=args.aspect, delivery=args.delivery)
         final_edl, report, artifacts = render_and_verify_loop(
             edl, out_dir / "lyric_parody.mp4", work_dir=out_dir / "passes",
