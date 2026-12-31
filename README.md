@@ -13,6 +13,16 @@
 | **Mode B · Melodic / Drum Instrument (YTPMV·음MAD)** | [이로이로TV `함정카드`](https://youtu.be/pevQ2BvCFLI) | 짧은 모음·비명·타격음을 `pyworld` 피치 평탄화 후 MIDI 음계·드럼으로 연주 + 좌우반전·멀티패널 분할 |
 | **Mode C · Flow / Sentence-Mix Mashup** | [정했다일기석 `에미넴 - 사랑찾아 인생찾아 Remix`](https://youtu.be/__dikMFhMRY) | `WhisperX` 강제정렬로 단어·음절을 타깃 곡의 랩/보컬 플로우·BPM에 밀착 조합 |
 
+## 데모 (실험 단계)
+
+> `h2i sing`의 결과물입니다. **아직 "노래처럼 들린다"는 청취 기준을 통과하지 못했습니다** (2026-12-31). 미리보기를 누르면 소리가 있는 20초 영상이 열립니다.
+
+| 연설 장면 → ILLIT 멜로디 | 토크 영상 → APT 멜로디 |
+|---|---|
+| [![연설 장면 데모](docs/demo/hwang-illit.gif)](docs/demo/hwang-illit.mp4) | [![토크 영상 데모](docs/demo/chim-apt.gif)](docs/demo/chim-apt.mp4) |
+
+원본 영상과 음원의 권리는 각 권리자에게 있습니다. 이 저장소를 공개하기 전에는 본인이나 동의를 받은 사람의 영상, 사용 허락을 받은 곡으로 바꿔야 합니다.
+
 ## Documentation Index
 
 | # | Document | Contents |
